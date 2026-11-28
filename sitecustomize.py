@@ -85,10 +85,12 @@ _PRESETS = {
     # MI350P Qwen3.8-Flash-Next, plugin-harness/dossiers/mi350p-qwen-flash-2026-10-08.md (k38).
     "mi350p-qwen-flash": {
         "VLLM_ROCM_USE_AITER": "1", "VLLM_ROCM_USE_SKINNY_GEMM": "0",
-        # vLLM 0.34.0 flipped VLLM_ROCM_USE_AITER_LINEAR to True, so every dense bf16 linear
-        # runs AITER's untuned GEMMs: -50..-70% at c8/c32 on this card, and the logits drift
-        # enough to stop the model mid-think (dossier amd-qwen-flash-loop-2026-11-27, wake#125).
-        # Pin it off in the preset so no 0.34.0 deployment inherits the hazard by default.
+        # VLLM_ROCM_USE_AITER_LINEAR defaults to True in BOTH 0.33.0 and 0.34.0 (checked in
+        # vllm/envs.py of each sdist); what turns it on here is the AITER=1 parent switch above,
+        # which defaults to False. So this pin keeps AITER's MoE/fusion ops and drops only its
+        # untuned bf16 linear GEMMs, which cost -50..-70% at c8/c32 on this card and drift the
+        # logits enough to stop the model mid-think (dossier amd-qwen-flash-loop-2026-11-27,
+        # wake#125; corrected at wake#254 — it was never a 0.34.0 default flip).
         "VLLM_ROCM_USE_AITER_LINEAR": "0",
         "VLLM_DISABLE_SHARED_EXPERTS_STREAM": "1", "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS": "1",
         "AITER_CONFIG_FMOE": "/plugins/suffix_hybrid/configs/mi350p_tuned_fmoe.csv",
