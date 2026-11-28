@@ -6,6 +6,8 @@ keeps MTP steps that reuse the step-0 selection on the stock path. Silicon check
 gate qsa_dense_bench."""
 from types import SimpleNamespace
 
+import pytest
+
 from suffix_hybrid import rocm_patches as rp
 
 PATCH = rp.PATCHES["SUFFIX_ROCM_QSA_DENSE"]
@@ -50,3 +52,22 @@ def test_dense_gate_carries_the_metadata_stash():
     fields = next(p for p in PATCH if "_suffix_seq_lens: torch.Tensor" in p.new)
     build = next(p for p in PATCH if "_suffix_seq_lens=common_attn_metadata.seq_lens" in p.new)
     assert "_suffix_query_start_loc" in fields.new and "_suffix_query_start_loc" in build.new
+
+
+def test_split_partials_never_exceed_the_scratch_budget():
+    """The partials are (splits, tokens, heads, head_dim) float32 — they scale with the whole
+    batch, so an 8k-token prefill at c8 asked for 5.79 GiB and killed the EngineCore
+    (torch.OutOfMemoryError, 2026-11-28). A long prefill must shrink the split count, never
+    the other way round; splits=1 writes straight into `out` and allocates nothing."""
+    pytest.importorskip("triton")  # the kernel module imports triton at module level
+    from suffix_hybrid.kernels.qsa_dense_rocm import PARTIALS_BUDGET_BYTES, _fit_splits
+    # The shape that crashed: 64k tokens x 16 query heads x 128 head_dim, 64 splits.
+    assert _fit_splits(64, 65536, 16, 128) == 1
+    # A c1 chat step keeps its splits: 512 tokens is 4 MiB per split.
+    assert _fit_splits(64, 512, 16, 128) == 64
+    # Whatever the shape, the chosen count fits the budget (or is the floor of 1).
+    for tokens in (1, 512, 4096, 8192, 65536, 262144):
+        for splits in (1, 2, 8, 32, 64):
+            got = _fit_splits(splits, tokens, 16, 128)
+            assert got <= splits and got >= 1 and got & (got - 1) == 0
+            assert got == 1 or got * tokens * 16 * 128 * 4 <= PARTIALS_BUDGET_BYTES
