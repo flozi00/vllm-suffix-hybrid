@@ -31,6 +31,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from suffix_hybrid.kernels.qsa_scratch import fit_splits
+
 MARK = "[suffix qsa-dense]"
 DENSE_BLOCK_M = 64  # query rows x group heads of one dense program
 # BLOCK_N, num_warps, num_stages, target programs (the context split: (requests x KV heads)
@@ -39,19 +41,6 @@ DENSE_CONFIG = (32, 4, 1, 256)
 # Runtime counts are never specialized (k40 JIT log: new ==1 / %16 variants of these kernels
 # compiled mid-serving, 0.1-0.6 s engine stalls each).
 DENSE_MIN_REQUESTS = 4  # c1..c3 graphs keep the stock launch pair (k13: c1 17.8 vs 18.4 us)
-# The split partials are (splits, tokens, query heads, head_dim) float32, so they scale with the
-# WHOLE batch: an 8k-token prefill at c8 asked for 5.79 GiB and killed the EngineCore
-# (torch.OutOfMemoryError in partials(), 2026-11-28 — 112 s restart, every benchmark cell after it
-# failed). Splits are a latency knob, never a correctness one: 1 writes straight into `out`.
-PARTIALS_BUDGET_BYTES = 512 << 20
-
-
-def _fit_splits(splits, tokens, heads, head_dim):
-    """Largest power-of-two split count whose float32 partials fit PARTIALS_BUDGET_BYTES."""
-    per_split = max(1, tokens * heads * head_dim) * 4
-    while splits > 1 and splits * per_split > PARTIALS_BUDGET_BYTES:
-        splits //= 2
-    return splits
 
 
 @triton.jit
@@ -392,9 +381,9 @@ def qsa_attention(q, k_cache, v_cache, logical_indices, block_table, token_to_re
     dense_base = seq_lens.shape[0] * k_cache.shape[2]
     dense_splits = min(64, triton.next_power_of_2(max(1, dense_target // dense_base)))
     # Never let the scratch partials decide whether the engine survives: a long prefill shrinks
-    # the split count instead of asking for gigabytes it cannot get.
-    sparse_splits = _fit_splits(sparse_splits, q.shape[0], q.shape[1], q.shape[2])
-    dense_splits = _fit_splits(dense_splits, q.shape[0], q.shape[1], q.shape[2])
+    # the split count instead of asking for gigabytes it cannot get (qsa_scratch).
+    sparse_splits = fit_splits(sparse_splits, q.shape[0], q.shape[1], q.shape[2])
+    dense_splits = fit_splits(dense_splits, q.shape[0], q.shape[1], q.shape[2])
 
     def partials(splits):
         if splits == 1:
