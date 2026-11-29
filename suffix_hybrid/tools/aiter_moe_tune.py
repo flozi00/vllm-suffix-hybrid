@@ -60,6 +60,7 @@ def main() -> int:
         return 0
     work = tempfile.mkdtemp(prefix="moe-tune-")
     untuned, tuned = os.path.join(work, "untuned.csv"), os.path.join(work, "tuned.csv")
+    profile = os.path.join(work, "profile_fmoe.csv")
     with open(untuned, "w") as fh:
         fh.write(HEADER + "\n")
         for t in a.tokens.split(","):
@@ -69,7 +70,9 @@ def main() -> int:
     try:
         # --batch 1: the tuner writes the CSV after every shape, so a timeout keeps the finished ones.
         rc = subprocess.run([sys.executable, tuner, "--untune_file", untuned, "--tune_file", tuned,
-                             "--batch", "1"], cwd=os.path.dirname(tuner), timeout=a.timeout).returncode
+                             "--profile_file", profile, "--batch", "1"],
+                            cwd=os.path.dirname(tuner), timeout=a.timeout,
+                            env={**os.environ, "FLYDSL_RUNTIME_CACHE_DIR": os.path.join(work, "flydsl-cache")}).returncode
     except subprocess.TimeoutExpired:
         rc = "timeout"
     say(f"tuner exit {rc}")
