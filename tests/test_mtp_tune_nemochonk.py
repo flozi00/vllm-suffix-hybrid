@@ -1324,3 +1324,47 @@ def test_marlin_mxfp4_snapshot_parity_and_non_mtp_exclusion(monkeypatch):
         build_functional(m_marlin)
 
 
+def test_sm120_gate_linear_fp32_weight_with_bf16_activations():
+    """Regression for SM120 silicon bug: vLLM GateLinear uses _GateLinearMethod
+    (subclass of UnquantizedLinearMethod) with float32 weights and NO
+    force_fp32_compute attribute while receiving bfloat16 activations."""
+    class _GateLinearMethod(UnquantizedLinearMethod):
+        pass
+
+    m = ToyMistralLarge5MTP(seed=131, norm_strategy="megatron", shortcut_moe=True,
+                            ffn_layer_types=["moe"], soft_cap=30.0, expert_quant="mxfp4")
+    # Convert model to bfloat16 EXCEPT mlp.gate which keeps float32 weights +
+    # _GateLinearMethod + out_dtype=torch.float32 (exact SM120 GateLinear layout).
+    m = m.to(torch.bfloat16)
+    gate = m.model.layers[str(LAYER_OFFSET)].mlp.gate
+    gate.weight = nn.Parameter(gate.weight.detach().float())
+    gate.quant_method = _GateLinearMethod()
+    gate.out_dtype = torch.float32
+    if hasattr(gate, "force_fp32_compute"):
+        delattr(gate, "force_fp32_compute")
+    # Router biases also remain float32 on SM120.
+    mlp = m.model.layers[str(LAYER_OFFSET)].mlp
+    if getattr(mlp, "router_biases", None) is not None:
+        mlp.router_biases = nn.Parameter(mlp.router_biases.detach().float())
+
+    loras = L.attach_all(m, DEFAULT_TARGETS, rank=4, alpha=8.0)
+    fam = build_functional(m)
+    trainer = Trainer(fam, loras, lr=1e-3, accum=1)
+
+    g = torch.Generator().manual_seed(77)
+    b_sz, t = 2, 10
+    batch = dict(
+        h=torch.randn(b_sz, t, H, generator=g, dtype=torch.bfloat16) * 0.4,
+        tok=torch.randint(0, V, (b_sz, t), generator=g),
+        pos=torch.arange(t).repeat(b_sz, 1),
+        anchor=torch.ones(b_sz, t, dtype=torch.bool),
+        lens=torch.tensor([t, t - 2]),
+    )
+    lv, _ = trainer.micro_step(batch)
+    assert np.isfinite(lv) and trainer.steps == 1
+    with torch.no_grad():
+        rep = chain_replay(fam, batch, trainer.serving_params(), K)
+    assert rep["pred1"].shape == (b_sz, t)
+
+
+

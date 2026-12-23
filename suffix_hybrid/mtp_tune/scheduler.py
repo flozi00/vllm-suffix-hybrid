@@ -141,7 +141,7 @@ class Tuner:
         except Exception as exc:  # noqa: BLE001 - never kill the engine
             self.disabled = True
             _log(f"DISABLED after trainer exception (serving unaffected): "
-                 f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=4)}")
+                 f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=12)}")
             return {"worked": False, "disabled": True}
         ms = (time.perf_counter() - t0) * 1e3
         if worked:
