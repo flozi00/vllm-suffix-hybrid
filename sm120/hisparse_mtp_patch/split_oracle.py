@@ -13,7 +13,10 @@ row's attention indices must read EXACTLY the host rows of its positions
      split on identical inputs, both byte-exact;
   B  k=5 (6 rows, needs 132,388 B smem on stock): the split chosen from this
      GPU's shared memory, byte-exact;
-  C  B's step captured in one CUDA graph, replayed with new top-k, byte-exact.
+  C  B's step captured in one CUDA graph, replayed with new top-k, byte-exact;
+  D  k=4 (q=5, top_k=2048, hot=12288, r=4; MistralLarge5 SM120: 94,756 B <=
+     101,376 B vs stock 111,140 B refusal): split chosen from this GPU's shared
+     memory, byte-exact.
 Not applicable (exit 3): no CUDA / not SM120 / vLLM without the union resolver
 (0.30.0)."""
 import sys
@@ -169,6 +172,25 @@ def main() -> int:
             good += _check(raw, host, bt, ids6, topk, phys)
         ok &= good == 8
         lines.append(f"C k=5 split in a CUDA graph: {good}/8 replays byte-exact")
+
+        # D: k=4 (q=5, top_k=2048, hot=12288, r=4) MistralLarge5 SM120 case:
+        # 94,756 B <= 101,376 B (vs stock 5-row union 111,140 B refusal).
+        assert HS.residency_smem_bytes(4 * TOP_K, 6 * TOP_K) == 94756 <= 101376
+        rt4, raw4 = _runtime(R, 5, reqs, dev, hot=6 * TOP_K)
+        rt4.bind_source_cache(host)
+        r4 = getattr(rt4.index_group, "_suffix_pass_rows", 0)
+        ids5 = torch.arange(reqs, dtype=torch.int32, device=dev).repeat_interleave(5)
+        good = 0
+        for _ in range(12):
+            topk = _topk(gen, 5, reqs, dev)
+            phys = _step(rt4, ids5, bt, topk)
+            torch.cuda.synchronize()
+            good += _check(raw4, host, bt, ids5, topk, phys)
+        ok &= good == 12 and r4 == 4
+        lines.append(
+            f"D k=4 (q=5, hot=12288, ML5 SM120) split into passes of {r4}: "
+            f"{good}/12 steps byte-exact"
+        )
     except Exception as exc:  # noqa: BLE001 - any error is a FAIL: refuse to serve
         import traceback
 

@@ -501,7 +501,12 @@ def apply_to_module(module) -> None:
 
     def _fused_forward(self, hidden_states):
         qa_cls, get_key, mxfp8_key = _get_helpers()
-        if _is_batch_invariant() or get_key(self.w2) != mxfp8_key:
+        if (
+            _is_batch_invariant()
+            or get_key(self.w2) != mxfp8_key
+            or hasattr(getattr(self.w2, "quant_method", None), "_lora")
+            or hasattr(self.w2, "punica_wrapper")
+        ):
             return orig_forward(self, hidden_states)
 
         if not _STATE["sm120_checked"]:

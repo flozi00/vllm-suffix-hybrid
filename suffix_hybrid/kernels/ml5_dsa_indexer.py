@@ -46,10 +46,18 @@ MARKER = "[suffix ml5-indexer]"
 N_HEADS = 4
 HEAD_DIM = 128
 GROUP_G = 4
+GROUP_G5 = 5
+GROUP_G2 = 2
+SUPPORTED_GROUP_GS = (1, GROUP_G2, GROUP_G, GROUP_G5)
 DEFAULT_PAGE_SIZE = 64
 CACHE_ROW_BYTES = HEAD_DIM + 4  # 128 e4m3 bytes + 4 fp32 scale bytes = 132
 
 _INSTALLED: dict[str, Any] = {"done": False, "orig_padded": None, "orig_init": None}
+
+
+def is_active() -> bool:
+    """True once ``install()`` has hooked MistralLarge5Indexer in this process."""
+    return bool(_INSTALLED.get("done", False))
 
 
 def _jit(fn=None, **kwargs):
@@ -196,6 +204,221 @@ def _ml5_dsa_paged_g4_kernel(
     m_row = r0 + (m_offs // 4)
     m_head = m_offs % 4
     m_valid = m_row < total_rows
+
+    q_tile = tl.load(
+        q_ptr + m_row[:, None] * q_s0 + m_head[:, None] * q_s1 + d_offs[None, :],
+        mask=m_valid[:, None],
+        other=0.0,
+    )
+    w_tile = tl.load(
+        w_ptr + m_row * w_s0 + m_head * w_s1,
+        mask=m_valid,
+        other=0.0,
+    ).to(tl.float32)
+
+    n_offs = tl.arange(0, BLOCK_N).to(tl.int64)
+    scale_base = PAGE * 32
+
+    for n_base in range(k0, k1, BLOCK_N):
+        n = n_base + n_offs
+        n_live = n < k1
+        pg = tl.load(
+            bt_ptr + grp * bt_s0 + (n // PAGE) * bt_s1,
+            mask=n_live,
+            other=0,
+        ).to(tl.int64)
+        slot = n % PAGE
+
+        k_tile = tl.load(
+            kv_ptr + (pg * prow + slot)[:, None] * 128 + d_offs[None, :],
+            mask=n_live[:, None],
+            other=0.0,
+        )
+        ks_tile = tl.load(
+            ks_ptr + pg * sp + scale_base + slot,
+            mask=n_live,
+            other=0.0,
+        ).to(tl.float32)
+
+        acc = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32)  # [16, BLOCK_N]
+        weighted = tl.maximum(acc, 0.0) * w_tile[:, None]
+        row_logits = (
+            tl.sum(tl.reshape(weighted, (4, 4, BLOCK_N)), axis=1) * ks_tile[None, :]
+        )
+
+        store_mask = row_valid[:, None] & (n[None, :] < cl_g[:, None])
+        tl.store(
+            out_ptr + rr[:, None] * out_s0 + n[None, :] * out_s1,
+            row_logits,
+            mask=store_mask,
+        )
+
+
+@_jit
+def _ml5_dsa_paged_g5_kernel(
+    q_ptr,
+    q_s0,
+    q_s1,
+    w_ptr,
+    w_s0,
+    w_s1,
+    kv_ptr,
+    ks_ptr,
+    bt_ptr,
+    bt_s0,
+    bt_s1,
+    cl_ptr,
+    out_ptr,
+    out_s0,
+    out_s1,
+    total_rows,
+    n_cols,
+    prow,
+    sp,
+    splits,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MIN_TILES: tl.constexpr,
+):
+    """MTP-4 row-grouped paged decode kernel (G=5, H=4 -> 20 active rows in M=32).
+
+    Packs 5 consecutive MTP verify rows x 4 heads into the first 20 rows of one
+    [32, 128] FP8 Q tile (2x native ``m16n8k32`` tiles, 12 zero-masked rows in
+    registers, zero global padding), sharing ONE K-cache HBM sweep and ONE
+    block-table row ``bt[grp, :]`` across all 5 rows of the request.
+    """
+    grp = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1).to(tl.int64)
+
+    r0 = grp * 5
+    g_offs = tl.arange(0, 8).to(tl.int64)
+    rr = r0 + g_offs
+    row_valid = (g_offs < 5) & (rr < total_rows)
+
+    cl_g = tl.load(cl_ptr + rr, mask=row_valid, other=0).to(tl.int64)
+    cl_g = tl.minimum(tl.maximum(cl_g, 0), n_cols)
+    hi = tl.max(cl_g, axis=0)
+
+    tiles = (hi + PAGE - 1) // PAGE
+    per = tl.maximum((tiles + splits - 1) // splits, MIN_TILES) * PAGE
+    k0 = split_id * per
+    k1 = tl.minimum(k0 + per, hi)
+    if k0 >= k1:
+        return
+
+    # Pack G=5 rows x H=4 heads = 20 active rows into M=32 (8 virtual rows x 4 heads).
+    m_offs = tl.arange(0, 32).to(tl.int64)
+    d_offs = tl.arange(0, 128).to(tl.int64)
+    m_g = m_offs // 4
+    m_row = r0 + m_g
+    m_head = m_offs % 4
+    m_valid = (m_g < 5) & (m_row < total_rows)
+
+    q_tile = tl.load(
+        q_ptr + m_row[:, None] * q_s0 + m_head[:, None] * q_s1 + d_offs[None, :],
+        mask=m_valid[:, None],
+        other=0.0,
+    )
+    w_tile = tl.load(
+        w_ptr + m_row * w_s0 + m_head * w_s1,
+        mask=m_valid,
+        other=0.0,
+    ).to(tl.float32)
+
+    n_offs = tl.arange(0, BLOCK_N).to(tl.int64)
+    scale_base = PAGE * 32
+
+    for n_base in range(k0, k1, BLOCK_N):
+        n = n_base + n_offs
+        n_live = n < k1
+        pg = tl.load(
+            bt_ptr + grp * bt_s0 + (n // PAGE) * bt_s1,
+            mask=n_live,
+            other=0,
+        ).to(tl.int64)
+        slot = n % PAGE
+
+        k_tile = tl.load(
+            kv_ptr + (pg * prow + slot)[:, None] * 128 + d_offs[None, :],
+            mask=n_live[:, None],
+            other=0.0,
+        )
+        ks_tile = tl.load(
+            ks_ptr + pg * sp + scale_base + slot,
+            mask=n_live,
+            other=0.0,
+        ).to(tl.float32)
+
+        acc = tl.dot(q_tile, tl.trans(k_tile), out_dtype=tl.float32)  # [32, BLOCK_N]
+        weighted = tl.maximum(acc, 0.0) * w_tile[:, None]
+        row_logits = (
+            tl.sum(tl.reshape(weighted, (8, 4, BLOCK_N)), axis=1) * ks_tile[None, :]
+        )
+
+        store_mask = row_valid[:, None] & (n[None, :] < cl_g[:, None])
+        tl.store(
+            out_ptr + rr[:, None] * out_s0 + n[None, :] * out_s1,
+            row_logits,
+            mask=store_mask,
+        )
+
+
+@_jit
+def _ml5_dsa_paged_g2_kernel(
+    q_ptr,
+    q_s0,
+    q_s1,
+    w_ptr,
+    w_s0,
+    w_s1,
+    kv_ptr,
+    ks_ptr,
+    bt_ptr,
+    bt_s0,
+    bt_s1,
+    cl_ptr,
+    out_ptr,
+    out_s0,
+    out_s1,
+    total_rows,
+    n_cols,
+    prow,
+    sp,
+    splits,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MIN_TILES: tl.constexpr,
+):
+    """MTP-1 row-grouped paged decode kernel (G=2, H=4 -> 8 active rows in M=16).
+
+    Packs 2 consecutive rows x 4 heads into the first 8 rows of one [16, 128]
+    FP8 Q tile, sharing ONE K-cache HBM read and ONE block-table row per request.
+    """
+    grp = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1).to(tl.int64)
+
+    r0 = grp * 2
+    g_offs = tl.arange(0, 4).to(tl.int64)
+    rr = r0 + g_offs
+    row_valid = (g_offs < 2) & (rr < total_rows)
+
+    cl_g = tl.load(cl_ptr + rr, mask=row_valid, other=0).to(tl.int64)
+    cl_g = tl.minimum(tl.maximum(cl_g, 0), n_cols)
+    hi = tl.max(cl_g, axis=0)
+
+    tiles = (hi + PAGE - 1) // PAGE
+    per = tl.maximum((tiles + splits - 1) // splits, MIN_TILES) * PAGE
+    k0 = split_id * per
+    k1 = tl.minimum(k0 + per, hi)
+    if k0 >= k1:
+        return
+
+    m_offs = tl.arange(0, 16).to(tl.int64)
+    d_offs = tl.arange(0, 128).to(tl.int64)
+    m_g = m_offs // 4
+    m_row = r0 + m_g
+    m_head = m_offs % 4
+    m_valid = (m_g < 2) & (m_row < total_rows)
 
     q_tile = tl.load(
         q_ptr + m_row[:, None] * q_s0 + m_head[:, None] * q_s1 + d_offs[None, :],
@@ -464,6 +687,30 @@ def _require_triton_cuda(tensor: torch.Tensor, where: str) -> None:
         )
 
 
+def _select_paged_group_size(
+    q_dim: int, q_shape: tuple[int, ...], bt_rows: int
+) -> tuple[int, int]:
+    """Return ``(active_group_g, next_n)`` for paged decode dispatch.
+
+    ``active_group_g`` is one of ``{4, 5, 2, 1}`` (matching the native grouped
+    Triton kernel to launch; ``1`` runs the single-row kernel). ``G=4`` takes
+    priority on exact ``4``-row groups to keep the MTP-3 path untouched.
+    """
+    if q_dim == 4:
+        bsz, next_n = int(q_shape[0]), int(q_shape[1])
+        if bt_rows == bsz and next_n in (GROUP_G, GROUP_G5, GROUP_G2):
+            return next_n, next_n
+        return 1, next_n
+    if q_dim == 3:
+        rows = int(q_shape[0])
+        if rows > 0 and bt_rows > 0:
+            for g in (GROUP_G, GROUP_G5, GROUP_G2):
+                if rows % g == 0 and bt_rows == rows // g:
+                    return g, g
+        return 1, 1
+    raise ValueError(f"{MARKER} q must be 3D or 4D, got shape {q_shape}")
+
+
 def ml5_dsa_paged_logits(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -480,11 +727,12 @@ def ml5_dsa_paged_logits(
     """Launch native H=4, D=128 paged indexer logits on SM120.
 
     Accepts either:
-      * 4D MTP-grouped ``q`` ``[B, G, 4, 128]`` (with ``G == 4`` using the fused
-        row-grouped ``m16n8k32`` kernel and ``G == 1`` using the single-row
-        kernel), ``block_tables [B, max_blocks]``, ``context_lens [B, G]``; or
+      * 4D MTP-grouped ``q`` ``[B, G, 4, 128]`` (with ``G in {2, 4, 5}`` using
+        the fused row-grouped kernels sharing K-cache loads and ``G == 1`` using
+        the single-row kernel), ``block_tables [B, max_blocks]``,
+        ``context_lens [B, G]``; or
       * 3D flat ``q`` ``[rows, 4, 128]``, ``block_tables [rows, max_blocks]``
-        (or ``[rows // 4, max_blocks]`` when ``rows % 4 == 0``),
+        (or ``[rows // G, max_blocks]`` for ``G in {2, 4, 5}``),
         ``context_lens [rows]``.
     """
     _require_triton_cuda(q, "ml5_dsa_paged_logits")
@@ -493,19 +741,16 @@ def ml5_dsa_paged_logits(
         validate_contract(n_heads, head_dim, "ml5_dsa_paged_logits")
         rows = bsz * next_n
         q3 = q.contiguous().view(rows, n_heads, head_dim)
-        use_g4 = next_n == GROUP_G and block_tables.shape[0] == bsz
     elif q.dim() == 3:
         rows, n_heads, head_dim = q.shape
         validate_contract(n_heads, head_dim, "ml5_dsa_paged_logits")
         q3 = q.contiguous()
-        use_g4 = (
-            rows > 0
-            and rows % GROUP_G == 0
-            and block_tables.shape[0] == rows // GROUP_G
-        )
-        next_n = GROUP_G if use_g4 else 1
     else:
         raise ValueError(f"{MARKER} q must be 3D or 4D, got shape {tuple(q.shape)}")
+
+    active_g, next_n = _select_paged_group_size(
+        q.dim(), tuple(q.shape), int(block_tables.shape[0])
+    )
 
     if q3.dtype != torch.float8_e4m3fn:
         raise ValueError(f"{MARKER} q must be float8_e4m3fn, got {q3.dtype}")
@@ -536,10 +781,68 @@ def ml5_dsa_paged_logits(
     if rows == 0 or n_cols == 0:
         return out[:rows, :n_cols]
 
-    if use_g4:
+    if active_g == GROUP_G:
         num_groups = (rows + GROUP_G - 1) // GROUP_G
         splits = _splits_for(num_groups, n_cols, q.device, page_size)
         _ml5_dsa_paged_g4_kernel[(num_groups, splits)](
+            q3,
+            q3.stride(0),
+            q3.stride(1),
+            w2,
+            w2.stride(0),
+            w2.stride(1),
+            kv_fp8,
+            ks_f32,
+            bt,
+            bt.stride(0),
+            bt.stride(1),
+            cl,
+            out,
+            out.stride(0),
+            out.stride(1),
+            rows,
+            n_cols,
+            prow,
+            sp,
+            splits,
+            PAGE=page_size,
+            BLOCK_N=block_n,
+            MIN_TILES=min_tiles,
+            num_warps=4,
+        )
+    elif active_g == GROUP_G5:
+        num_groups = (rows + GROUP_G5 - 1) // GROUP_G5
+        splits = _splits_for(num_groups, n_cols, q.device, page_size)
+        _ml5_dsa_paged_g5_kernel[(num_groups, splits)](
+            q3,
+            q3.stride(0),
+            q3.stride(1),
+            w2,
+            w2.stride(0),
+            w2.stride(1),
+            kv_fp8,
+            ks_f32,
+            bt,
+            bt.stride(0),
+            bt.stride(1),
+            cl,
+            out,
+            out.stride(0),
+            out.stride(1),
+            rows,
+            n_cols,
+            prow,
+            sp,
+            splits,
+            PAGE=page_size,
+            BLOCK_N=block_n,
+            MIN_TILES=min_tiles,
+            num_warps=4,
+        )
+    elif active_g == GROUP_G2:
+        num_groups = (rows + GROUP_G2 - 1) // GROUP_G2
+        splits = _splits_for(num_groups, n_cols, q.device, page_size)
+        _ml5_dsa_paged_g2_kernel[(num_groups, splits)](
             q3,
             q3.stride(0),
             q3.stride(1),
@@ -814,6 +1117,138 @@ def _unwrap_q_arg(q_arg):
     return q_arg, None
 
 
+def _route_mqa_logits_module(mod) -> bool:
+    """Wrap fp8_fp4_paged_mqa_logits / fp8_fp4_mqa_logits on ``mod`` (idempotent)."""
+    if mod is None or getattr(mod, "__suffix_ml5_indexer_routed__", False):
+        return False
+    orig_paged = getattr(mod, "fp8_fp4_paged_mqa_logits", None)
+    orig_prefill = getattr(mod, "fp8_fp4_mqa_logits", None)
+    if orig_paged is None and orig_prefill is None:
+        return False
+
+    if orig_paged is not None:
+        def _paged_wrapper(
+            q_arg,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+            indices=None,
+            _orig=orig_paged,
+        ):
+            q_t, q_sc = _unwrap_q_arg(q_arg)
+            if q_t.shape[-2] == N_HEADS:
+                if q_sc is not None:
+                    raise RuntimeError(
+                        f"{MARKER} FP4 Q cache not supported in H=4 FP8 indexer"
+                    )
+                if indices is not None:
+                    raise RuntimeError(
+                        f"{MARKER} varlen SM100 indices not supported on SM120 H=4 path"
+                    )
+                validate_contract(q_t.shape[-2], q_t.shape[-1], "fp8_fp4_paged_mqa_logits")
+                return ml5_dsa_paged_logits(
+                    q_t,
+                    weights,
+                    kv_cache,
+                    block_tables,
+                    context_lens,
+                    max_model_len=max_model_len,
+                    clean_logits=clean_logits,
+                )
+            return _orig(
+                q_arg,
+                kv_cache,
+                weights,
+                context_lens,
+                block_tables,
+                schedule_metadata,
+                max_model_len,
+                clean_logits=clean_logits,
+                logits_dtype=logits_dtype,
+                indices=indices,
+            )
+
+        mod.fp8_fp4_paged_mqa_logits = _paged_wrapper
+
+    if orig_prefill is not None:
+        def _prefill_wrapper(
+            q_arg,
+            kv_arg,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_seqlen_k=None,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+            _orig=orig_prefill,
+        ):
+            q_t, q_sc = _unwrap_q_arg(q_arg)
+            if q_t.shape[-2] == N_HEADS:
+                if q_sc is not None:
+                    raise RuntimeError(
+                        f"{MARKER} FP4 Q cache not supported in H=4 FP8 prefill indexer"
+                    )
+                validate_contract(q_t.shape[-2], q_t.shape[-1], "fp8_fp4_mqa_logits")
+                k_t, ks_t = kv_arg
+                compressed = isinstance(max_seqlen_k, int) and not isinstance(max_seqlen_k, bool)
+                return ml5_dsa_prefill_logits(
+                    q_t,
+                    weights,
+                    k_t,
+                    ks_t,
+                    cu_seqlen_ks,
+                    cu_seqlen_ke,
+                    max_seqlen_k=max_seqlen_k if compressed else None,
+                    compressed=compressed,
+                    clean_logits=bool(clean_logits),
+                )
+            return _orig(
+                q_arg,
+                kv_arg,
+                weights,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                max_seqlen_k,
+                clean_logits=clean_logits,
+                logits_dtype=logits_dtype,
+            )
+
+        mod.fp8_fp4_mqa_logits = _prefill_wrapper
+
+    mod.__suffix_ml5_indexer_routed__ = True
+    return True
+
+
+def install_on_module(mod) -> bool:
+    """Post-import callback entrypoint safe against circular/nested imports.
+
+    When ``nemochonk_vllm.model.indexer`` imports ``vllm.utils.deep_gemm``
+    mid-file (line 42, before ``_padded_indexer_num_heads`` /
+    ``MistralLarge5Indexer`` are defined), this routes ``deep_gemm`` without
+    prematurely touching the half-initialized ``nemochonk_vllm.model.indexer``
+    module. Once ``nemochonk_vllm.model.indexer`` finishes executing, its own
+    post-import callback runs ``install(indexer_mod=mod)`` with full
+    fail-closed anchor checking.
+    """
+    if not gate_on():
+        return False
+    name = getattr(mod, "__name__", "")
+    if name == "nemochonk_vllm.model.indexer":
+        return install(indexer_mod=mod)
+    if name in (
+        "vllm.model_executor.layers.sparse_attn_indexer",
+        "vllm.utils.deep_gemm",
+    ):
+        _route_mqa_logits_module(mod)
+        return True
+    return install()
+
+
 def install(
     indexer_mod=None,
     sparse_mod=None,
@@ -849,36 +1284,37 @@ def install(
             "missing _padded_indexer_num_heads or MistralLarge5Indexer"
         )
 
-    if getattr(indexer_mod, "__suffix_ml5_indexer_installed__", False):
-        return True
+    newly_installed = False
+    if not getattr(indexer_mod, "__suffix_ml5_indexer_installed__", False):
+        orig_padded = indexer_mod._padded_indexer_num_heads
+        orig_init = indexer_mod.MistralLarge5Indexer.__init__
 
-    orig_padded = indexer_mod._padded_indexer_num_heads
-    orig_init = indexer_mod.MistralLarge5Indexer.__init__
-
-    def _ml5_padded_num_heads(num_heads: int) -> int:
-        if num_heads == N_HEADS:
-            return N_HEADS
-        raise RuntimeError(
-            f"{MARKER} {GATE}=1 requires index_n_heads={N_HEADS}, got {num_heads} "
-            "(fail closed; refusing DeepGEMM pad fallback)"
-        )
-
-    def _ml5_indexer_init(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        validate_contract(self.n_heads, self.head_dim, "MistralLarge5Indexer.__init__")
-        if self.n_heads_padded != N_HEADS:
+        def _ml5_padded_num_heads(num_heads: int) -> int:
+            if num_heads == N_HEADS:
+                return N_HEADS
             raise RuntimeError(
-                f"{MARKER} MistralLarge5Indexer.n_heads_padded={self.n_heads_padded}, "
-                f"expected {N_HEADS} (4->32 pad bypass did not take effect)"
+                f"{MARKER} {GATE}=1 requires index_n_heads={N_HEADS}, got {num_heads} "
+                "(fail closed; refusing DeepGEMM pad fallback)"
             )
 
-    indexer_mod._padded_indexer_num_heads = _ml5_padded_num_heads
-    indexer_mod.MistralLarge5Indexer.__init__ = _ml5_indexer_init
-    indexer_mod.__suffix_ml5_indexer_installed__ = True
-    _INSTALLED.update(done=True, orig_padded=orig_padded, orig_init=orig_init)
+        def _ml5_indexer_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            validate_contract(self.n_heads, self.head_dim, "MistralLarge5Indexer.__init__")
+            if self.n_heads_padded != N_HEADS:
+                raise RuntimeError(
+                    f"{MARKER} MistralLarge5Indexer.n_heads_padded={self.n_heads_padded}, "
+                    f"expected {N_HEADS} (4->32 pad bypass did not take effect)"
+                )
+
+        indexer_mod._padded_indexer_num_heads = _ml5_padded_num_heads
+        indexer_mod.MistralLarge5Indexer.__init__ = _ml5_indexer_init
+        indexer_mod.__suffix_ml5_indexer_installed__ = True
+        _INSTALLED.update(done=True, orig_padded=orig_padded, orig_init=orig_init)
+        newly_installed = True
 
     # Wire fp8_fp4_paged_mqa_logits / fp8_fp4_mqa_logits into sparse_attn_indexer
-    # and deep_gemm when present (fail closed on H=4 with unsupported D or FP4 Q).
+    # and deep_gemm when present — ALWAYS checked even on subsequent calls so
+    # late-imported routing modules are never skipped!
     targets = []
     if sparse_mod is not None:
         targets.append(sparse_mod)
@@ -889,110 +1325,15 @@ def install(
     elif "vllm.utils.deep_gemm" in sys.modules:
         targets.append(sys.modules["vllm.utils.deep_gemm"])
 
+    routed_any = False
     for mod in targets:
-        if getattr(mod, "__suffix_ml5_indexer_routed__", False):
-            continue
-        orig_paged = getattr(mod, "fp8_fp4_paged_mqa_logits", None)
-        orig_prefill = getattr(mod, "fp8_fp4_mqa_logits", None)
+        if _route_mqa_logits_module(mod):
+            routed_any = True
 
-        if orig_paged is not None:
-            def _paged_wrapper(
-                q_arg,
-                kv_cache,
-                weights,
-                context_lens,
-                block_tables,
-                schedule_metadata,
-                max_model_len,
-                clean_logits=False,
-                logits_dtype=torch.float32,
-                indices=None,
-                _orig=orig_paged,
-            ):
-                q_t, q_sc = _unwrap_q_arg(q_arg)
-                if q_t.shape[-2] == N_HEADS:
-                    if q_sc is not None:
-                        raise RuntimeError(
-                            f"{MARKER} FP4 Q cache not supported in H=4 FP8 indexer"
-                        )
-                    if indices is not None:
-                        raise RuntimeError(
-                            f"{MARKER} varlen SM100 indices not supported on SM120 H=4 path"
-                        )
-                    validate_contract(q_t.shape[-2], q_t.shape[-1], "fp8_fp4_paged_mqa_logits")
-                    return ml5_dsa_paged_logits(
-                        q_t,
-                        weights,
-                        kv_cache,
-                        block_tables,
-                        context_lens,
-                        max_model_len=max_model_len,
-                        clean_logits=clean_logits,
-                    )
-                return _orig(
-                    q_arg,
-                    kv_cache,
-                    weights,
-                    context_lens,
-                    block_tables,
-                    schedule_metadata,
-                    max_model_len,
-                    clean_logits=clean_logits,
-                    logits_dtype=logits_dtype,
-                    indices=indices,
-                )
-
-            mod.fp8_fp4_paged_mqa_logits = _paged_wrapper
-
-        if orig_prefill is not None:
-            def _prefill_wrapper(
-                q_arg,
-                kv_arg,
-                weights,
-                cu_seqlen_ks,
-                cu_seqlen_ke,
-                max_seqlen_k=None,
-                clean_logits=False,
-                logits_dtype=torch.float32,
-                _orig=orig_prefill,
-            ):
-                q_t, q_sc = _unwrap_q_arg(q_arg)
-                if q_t.shape[-2] == N_HEADS:
-                    if q_sc is not None:
-                        raise RuntimeError(
-                            f"{MARKER} FP4 Q cache not supported in H=4 FP8 prefill indexer"
-                        )
-                    validate_contract(q_t.shape[-2], q_t.shape[-1], "fp8_fp4_mqa_logits")
-                    k_t, ks_t = kv_arg
-                    compressed = isinstance(max_seqlen_k, int) and not isinstance(max_seqlen_k, bool)
-                    return ml5_dsa_prefill_logits(
-                        q_t,
-                        weights,
-                        k_t,
-                        ks_t,
-                        cu_seqlen_ks,
-                        cu_seqlen_ke,
-                        max_seqlen_k=max_seqlen_k if compressed else None,
-                        compressed=compressed,
-                        clean_logits=bool(clean_logits),
-                    )
-                return _orig(
-                    q_arg,
-                    kv_arg,
-                    weights,
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
-                    max_seqlen_k,
-                    clean_logits=clean_logits,
-                    logits_dtype=logits_dtype,
-                )
-
-            mod.fp8_fp4_mqa_logits = _prefill_wrapper
-
-        mod.__suffix_ml5_indexer_routed__ = True
-
-    _log(
-        f"ACTIVE: native H={N_HEADS}, D={HEAD_DIM} ML5 DSA indexer armed "
-        f"(G={GROUP_G} MTP-3 row-grouped m16n8k32 + G=1/prefill; 4->32 pad bypassed)."
-    )
+    if newly_installed or routed_any:
+        _log(
+            f"ACTIVE: native H={N_HEADS}, D={HEAD_DIM} ML5 DSA indexer armed "
+            f"(G={GROUP_G}/{GROUP_G5} MTP row-grouped m16n8k32 + G=1/{GROUP_G2}/prefill; "
+            "4->32 pad bypassed)."
+        )
     return True
