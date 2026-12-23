@@ -71,8 +71,10 @@ class FrozenLinear(torch.autograd.Function):
         ctx.layer = layer
         ctx.k = x.shape[-1]
         ctx.in_dtype = x.dtype
+        w = dense_weight(layer, ctx.k)
+        x_in = x.to(w.dtype) if (w is not None and w.dtype != x.dtype) else x
         with torch.no_grad():
-            return base_apply(layer, x)
+            return base_apply(layer, x_in)
 
     @staticmethod
     def backward(ctx, dy):
@@ -111,9 +113,10 @@ def dense_weight(layer, k):
     qm = getattr(layer, "quant_method", None)
     if hasattr(qm, "_inner"):
         qm = qm._inner
-    qm_name = getattr(type(qm), "_sft_base", type(qm)).__name__ if qm is not None else ""
-    ok_qm = (qm_name.startswith(("Unquantized", "SuffixNvFp4LMHead"))
-             if qm is not None else isinstance(layer, torch.nn.Linear))
+    qm_cls = getattr(type(qm), "_sft_base", type(qm)) if qm is not None else None
+    ok_qm = (any(c.__name__.startswith(("Unquantized", "SuffixNvFp4LMHead"))
+                 for c in qm_cls.__mro__)
+             if qm_cls is not None else isinstance(layer, torch.nn.Linear))
     if (w is None or w.dim() != 2 or not w.dtype.is_floating_point or w.element_size() < 2
             or int(w.shape[1]) != k or not ok_qm):
         return None
@@ -1040,12 +1043,15 @@ class MistralLarge5MTPFunctional(_MTPFunctionalBase):
 
     def moe(self, mlp, meta, ffn_input, routed_in, params):
         ex = getattr(mlp.experts, "routed_experts", mlp.experts)
-        if (getattr(mlp.gate, "force_fp32_compute", False)
-                and dense_weight(mlp.gate, routed_in.shape[-1]) is not None):
+        gate_w = dense_weight(mlp.gate, routed_in.shape[-1])
+        if gate_w is not None and (
+                gate_w.dtype == torch.float32
+                or getattr(mlp.gate, "force_fp32_compute", False)
+                or getattr(mlp.gate, "out_dtype", None) == torch.float32):
             bias = getattr(mlp.gate, "bias", None)
             logits = F.linear(
                 routed_in.float(),
-                self.c(mlp.gate.weight).float(),
+                self.c(gate_w).float(),
                 None if bias is None else self.c(bias).float(),
             )
             lora = getattr(mlp.gate, "_mtp_lora", None)
