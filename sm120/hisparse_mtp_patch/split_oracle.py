@@ -75,11 +75,40 @@ def _topk(gen, q, reqs, dev):
     return torch.stack(out).to(torch.int32).to(dev)
 
 
+def _bind_host(rt, host):
+    if hasattr(rt, "bind_host_cache"):
+        rt.bind_host_cache(host)
+    else:
+        rt.bind_source_cache(host)
+
+
 def _step(rt, ids, bt, topk):
+    import inspect
+
     rt.begin_forward()
-    rows = rt._step_rows(topk.shape[0])
-    rt._resolve_residency(resident=None, req_id_per_token=ids, block_table=bt,
-                          topk_indices=topk, block_size=BS, shared_rows=rows)
+    if len(inspect.signature(rt._step_rows).parameters) >= 2:
+        rows = rt._step_rows(topk.shape[0], 0)
+    else:
+        rows = rt._step_rows(topk.shape[0])
+    if hasattr(rt, "_launch_residency_kernel"):
+        rt._launch_residency_kernel(
+            device_handle=None,
+            req_id_per_token=ids,
+            num_valid_rows=None,
+            block_table=bt,
+            topk_indices=topk,
+            block_size=BS,
+            shared_rows=rows,
+        )
+    else:
+        rt._resolve_residency(
+            resident=None,
+            req_id_per_token=ids,
+            block_table=bt,
+            topk_indices=topk,
+            block_size=BS,
+            shared_rows=rows,
+        )
     rt._swap_rows(rows)
     return rt.index_group.shared_topk.physical_topk_indices[rows]
 
@@ -124,7 +153,7 @@ def main() -> int:
         host, bt = _host(reqs, dev)
         (up, up_raw), (sp, sp_raw) = _runtime(R, 4, reqs, dev), _runtime(R, 4, reqs, dev)
         for rt in (up, sp):
-            rt.bind_source_cache(host)
+            _bind_host(rt, host)
         assert not getattr(up.index_group, "_suffix_pass_rows", 0), "k=3 must fit one pass"
         HS.enable_split(R, sp, 2, 4, TOP_K)
         ids = torch.arange(reqs, dtype=torch.int32, device=dev).repeat_interleave(4)
@@ -139,7 +168,7 @@ def main() -> int:
 
         # B: k=5, the split this GPU's shared memory needs.
         rt, raw = _runtime(R, 6, reqs, dev)
-        rt.bind_source_cache(host)
+        _bind_host(rt, host)
         r = getattr(rt.index_group, "_suffix_pass_rows", 0)
         ids6 = torch.arange(reqs, dtype=torch.int32, device=dev).repeat_interleave(6)
         good = 0
@@ -153,7 +182,7 @@ def main() -> int:
 
         # C: the k=5 step in one CUDA graph, replayed with new top-k.
         rt, raw = _runtime(R, 6, reqs, dev)
-        rt.bind_source_cache(host)
+        _bind_host(rt, host)
         topk = _topk(gen, 6, reqs, dev)
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -177,7 +206,7 @@ def main() -> int:
         # 94,756 B <= 101,376 B (vs stock 5-row union 111,140 B refusal).
         assert HS.residency_smem_bytes(4 * TOP_K, 6 * TOP_K) == 94756 <= 101376
         rt4, raw4 = _runtime(R, 5, reqs, dev, hot=6 * TOP_K)
-        rt4.bind_source_cache(host)
+        _bind_host(rt4, host)
         r4 = getattr(rt4.index_group, "_suffix_pass_rows", 0)
         ids5 = torch.arange(reqs, dtype=torch.int32, device=dev).repeat_interleave(5)
         good = 0
