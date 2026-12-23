@@ -443,7 +443,8 @@ def test_compute_block_r_and_grid():
 
 
 def test_triton_kernel_ast_signature_and_constexprs():
-    src = inspect.getsource(LF._sm120_lora_fused_kernel)
+    kernel_fn = getattr(LF._sm120_lora_fused_kernel, "fn", LF._sm120_lora_fused_kernel)
+    src = inspect.getsource(kernel_fn)
     tree = ast.parse(src)
     fn_def = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
     assert fn_def.name == "_sm120_lora_fused_kernel"
