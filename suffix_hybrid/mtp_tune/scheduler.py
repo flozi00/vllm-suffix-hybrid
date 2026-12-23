@@ -36,7 +36,8 @@ import torch
 from suffix_hybrid.mtp_tune import lora as L
 from suffix_hybrid.mtp_tune.capture import Store, wrap_propose
 from suffix_hybrid.mtp_tune.gate import Gate, lang_tag
-from suffix_hybrid.mtp_tune.train import Trainer, build_functional, collate
+from suffix_hybrid.mtp_tune.train import (
+    Trainer, build_functional, collate, install_mxfp4_snapshot_hook)
 
 MARK = "[suffix mtp-tune]"
 TUNER = None
@@ -340,8 +341,18 @@ def install_worker_hook(cfg):
     if getattr(original, "_mtp_tune", False):
         return
 
+    # Arm pre-Marlin MXFP4 CPU snapshot hook before weights finish post-load repacking
+    # (only MTP RoutedExperts layers are snapshotted; main target layers are skipped).
+    install_mxfp4_snapshot_hook()
+
     @functools.wraps(original)
     def load_model(self, *args, **kwargs):
+        if getattr(self.vllm_config, "speculative_config", None) is not None:
+            try:
+                n_layers = int(self.vllm_config.model_config.get_total_num_hidden_layers())
+                install_mxfp4_snapshot_hook(target_num_layers=n_layers)
+            except Exception as exc:  # noqa: BLE001 - optional feature
+                _log(f"MXFP4 snapshot hook setup failed: {type(exc).__name__}: {exc}")
         result = original(self, *args, **kwargs)
         global TUNER
         try:
@@ -366,6 +377,12 @@ def install_worker_hook(cfg):
                  f"targets={sorted(TUNER.loras)}")
         except Exception as exc:  # noqa: BLE001 - tuning is optional
             TUNER = None
+            # Release any MTP MXFP4 CPU snapshots if tuning failed to install.
+            spec = getattr(self, "speculator", None)
+            if spec is not None and getattr(spec, "model", None) is not None:
+                for mod in spec.model.modules():
+                    if hasattr(mod, "_mtp_raw_mxfp4"):
+                        delattr(mod, "_mtp_raw_mxfp4")
             _log(f"install failed (serving unaffected): {type(exc).__name__}: {exc}")
         return result
 

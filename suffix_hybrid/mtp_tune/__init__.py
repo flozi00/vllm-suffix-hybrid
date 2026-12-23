@@ -155,6 +155,9 @@ DEFAULT_TARGETS = (
     # Qwen4Exp MTP (qwen3.8-flash-next): input fusion, attention, shared expert
     "*fc_embedding", "*fc_hidden", "*self_attn.qkv_proj", "*self_attn.o_proj",
     "*shared_expert.gate_up_proj", "*shared_expert.down_proj",
+    # MistralLarge5 MTP (NemoChonk): input fusion, latent MoE, shared/dense FFN
+    "*eagle_linear", "*mlp.routed_expert_down_proj", "*mlp.routed_expert_up_proj",
+    "*shared_experts.w1", "*shared_experts.w2", "*mlp.w1", "*mlp.w2",
 )
 
 

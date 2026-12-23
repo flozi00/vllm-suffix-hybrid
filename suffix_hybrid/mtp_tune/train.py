@@ -36,23 +36,28 @@ accepted prefix, so ``accepted length = #leading correct depths``.
 Families: ``Qwen4ExpFunctional`` (vllm/models/qwen4_exp/nvidia/mtp.py
 @ v0.30.0: residual_linear_shared input fusion, HyperConnection gated
 residual, QSA gated attention, Qwen3Next MoE + gated shared expert, HC
-final mixer). GLM-5.3 (GlmMoeDsaForCausalLM -> deepseek_v32/nvidia/mtp.py:
-enorm/hnorm/eh_proj, MLA + DSA indexer, grouped sigmoid routing) is not
-implemented yet: ``build_functional`` raises and tuning stays off.
+final mixer), ``MistralLarge5MTPFunctional`` (nemochonk_vllm/model/mtp.py:
+norm_e/norm_h, eagle_linear row-parallel input fusion, NoPE SparseMQA,
+shortcut latent MoE / ClampedReLU2 dense FFN, logits soft-cap). GLM-5.3
+(GlmMoeDsaForCausalLM -> deepseek_v32/nvidia/mtp.py: enorm/hnorm/eh_proj,
+MLA + DSA indexer, grouped sigmoid routing) is not implemented yet:
+``build_functional`` raises and tuning stays off.
 """
 from __future__ import annotations
 
-import math
-import time
-
 import contextlib
+import functools
+import math
+import re
+import sys
+import time
 
 import torch
 import torch.nn.functional as F
 
 from suffix_hybrid.mtp_tune.lora import (
-    SingleGroup, allreduce_grads, base_apply, copy_to_tp, gather_from_tp,
-    reduce_from_tp, tp_kind)
+    SingleGroup, allreduce_lora_grads, base_apply, copy_to_tp, gather_from_tp,
+    in_out, reduce_from_tp, tp_kind)
 
 PROBE_CHUNK = 512
 
@@ -65,6 +70,7 @@ class FrozenLinear(torch.autograd.Function):
     def forward(ctx, x, layer):
         ctx.layer = layer
         ctx.k = x.shape[-1]
+        ctx.in_dtype = x.dtype
         with torch.no_grad():
             return base_apply(layer, x)
 
@@ -76,24 +82,24 @@ class FrozenLinear(torch.autograd.Function):
         w = dense_weight(ctx.layer, k)
         if w is not None:   # plain float weight (bf16 head, unquantized): no probe
             with torch.no_grad():
-                return dy @ w[:dy.shape[-1]].to(dy.dtype), None
+                return (dy @ w[:dy.shape[-1]].to(dy.dtype)).to(ctx.in_dtype), None
         rows = nvfp4_rows(ctx.layer, k) or mxfp8_rows(ctx.layer, k)
-        if rows is not None and nvfp4_verified(ctx.layer, k, rows, dy.dtype):
+        if rows is not None and nvfp4_verified(ctx.layer, k, rows, ctx.in_dtype):
             n, step = dy.shape[-1], max(1, (1 << 24) // k)
             dx = torch.zeros(*dy.shape[:-1], k, dtype=torch.float32, device=dy.device)
             with torch.no_grad():
                 for r0 in range(0, n, step):
                     r1 = min(n, r0 + step)
-                    dx += (dy[..., r0:r1] @ rows(r0, r1).to(dy.dtype)).float()
-            return dx.to(dy.dtype), None
-        dx = dy.new_empty(*dy.shape[:-1], k)
+                    dx += (dy[..., r0:r1].to(ctx.in_dtype) @ rows(r0, r1).to(ctx.in_dtype)).float()
+            return dx.to(ctx.in_dtype), None
+        dx = dy.new_empty(*dy.shape[:-1], k, dtype=ctx.in_dtype)
         with torch.no_grad():
             for k0 in range(0, k, PROBE_CHUNK):
                 k1 = min(k, k0 + PROBE_CHUNK)
-                eye = torch.zeros(k1 - k0, k, dtype=dy.dtype, device=dy.device)
+                eye = torch.zeros(k1 - k0, k, dtype=ctx.in_dtype, device=dy.device)
                 eye[:, k0:k1].fill_diagonal_(1.0)
                 wt = base_apply(ctx.layer, eye)          # [c, N] = W_eff^T rows
-                dx[..., k0:k1] = dy @ wt.to(dy.dtype).T
+                dx[..., k0:k1] = (dy @ wt.to(dy.dtype).T).to(ctx.in_dtype)
         return dx, None
 
 
@@ -103,9 +109,13 @@ def dense_weight(layer, k):
     resident); None for packed / quantized weights (-> probe)."""
     w = getattr(layer, "weight", None)
     qm = getattr(layer, "quant_method", None)
-    qm = getattr(type(qm), "_sft_base", type(qm)).__name__ if qm is not None else ""
+    if hasattr(qm, "_inner"):
+        qm = qm._inner
+    qm_name = getattr(type(qm), "_sft_base", type(qm)).__name__ if qm is not None else ""
+    ok_qm = (qm_name.startswith(("Unquantized", "SuffixNvFp4LMHead"))
+             if qm is not None else isinstance(layer, torch.nn.Linear))
     if (w is None or w.dim() != 2 or not w.dtype.is_floating_point or w.element_size() < 2
-            or int(w.shape[1]) != k or not qm.startswith(("Unquantized", "SuffixNvFp4LMHead"))):
+            or int(w.shape[1]) != k or not ok_qm):
         return None
     return w
 
@@ -183,10 +193,154 @@ def nvfp4_verified(layer, k, rows, dtype, cols=64):
     return _NVFP4_OK[key]
 
 
-def expert_weights(handle, e):
-    """(w13 [2I, H] as [gate; up], w2 [H, I]) f32 effective weights of local
-    expert e."""
-    if handle["kind"] == "nvfp4":
+_MXFP4_LUT_CACHE: dict = {}
+_MTP_EXPERTS_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
+_TARGET_NUM_LAYERS: int | None = None
+
+
+def _mxfp4_lut(device):
+    lut = _MXFP4_LUT_CACHE.get(device)
+    if lut is None:
+        nib = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+                           dtype=torch.float32, device=device)
+        lut = torch.stack([nib.repeat(16), nib.repeat_interleave(16)], -1).contiguous()
+        _MXFP4_LUT_CACHE[device] = lut
+    return lut
+
+
+def _deq_mxfp4_2d(w_e, s_e, device=None):
+    """Dequantize packed MXFP4 [N, K/2] uint8 + E8M0 [N, K/32] scales -> [N, K] f32.
+    When `device` differs from `w_e.device` (e.g. CPU snapshot -> CUDA), stages
+    only this single expert onto `device` so zero GPU VRAM is held persistently."""
+    if device is not None and w_e.device != device:
+        w_e = w_e.to(device, non_blocking=True)
+        s_e = s_e.to(device, non_blocking=True)
+    n, half_k = w_e.shape
+    k = half_k * 2
+    vals = _mxfp4_lut(w_e.device)[w_e.int()].reshape(n, k // 32, 32)
+    sc = torch.exp2(s_e.view(torch.uint8).float() - 127.0)
+    return (vals * sc[:, :, None]).reshape(n, k)
+
+
+def _validate_mxfp4_tensors(w13, s13, w2, s2, non_gated=None):
+    """Validate canonical packed MXFP4 routed-expert tensors before Marlin/backend
+    repacking. Raises NotImplementedError on any dtype/shape mismatch."""
+    if (w13 is None or w2 is None or s13 is None or s2 is None
+            or w13.dtype != torch.uint8 or w2.dtype != torch.uint8
+            or w13.dim() != 3 or w2.dim() != 3):
+        raise NotImplementedError(
+            f"unsupported MXFP4 expert tensors: w13={None if w13 is None else (w13.dtype, tuple(w13.shape))} "
+            f"w2={None if w2 is None else (w2.dtype, tuple(w2.shape))}")
+    e, n13, half_h = w13.shape
+    e2, n2, half_i = w2.shape
+    h, i_dim = 2 * half_h, 2 * half_i
+    valid_n13 = ((i_dim,) if non_gated is True
+                 else (2 * i_dim,) if non_gated is False
+                 else (i_dim, 2 * i_dim))
+    if (e != e2 or n2 != h or n13 not in valid_n13 or h % 32 or i_dim % 32
+            or s13.element_size() != 1 or s2.element_size() != 1
+            or tuple(s13.shape) != (e, n13, h // 32)
+            or tuple(s2.shape) != (e, h, i_dim // 32)):
+        raise NotImplementedError(
+            f"unsupported MXFP4 expert layout: w13={tuple(w13.shape)} "
+            f"s13={tuple(s13.shape)} w2={tuple(w2.shape)} s2={tuple(s2.shape)}")
+
+
+def is_mtp_mxfp4_layer(layer, target_num_layers=None) -> bool:
+    """True iff `layer` is an MTP draft RoutedExperts (layer_idx >= target
+    num_hidden_layers), never one of the main target model's layers."""
+    if getattr(layer, "_mtp_tune_is_mtp", False):
+        return True
+    name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None) or ""
+    m = _MTP_EXPERTS_RE.search(str(name))
+    if m is None:
+        return False
+    layer_idx = int(m.group(1))
+    n_target = target_num_layers if target_num_layers is not None else _TARGET_NUM_LAYERS
+    if n_target is None:
+        try:
+            from vllm.config import get_current_vllm_config
+            mc = getattr(get_current_vllm_config(), "model_config", None)
+            if mc is not None:
+                htc = getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
+                if "mtp" in str(getattr(htc, "model_type", "")).lower():
+                    return True
+                if hasattr(mc, "get_total_num_hidden_layers"):
+                    n_target = int(mc.get_total_num_hidden_layers())
+                elif hasattr(htc, "num_hidden_layers"):
+                    n_target = int(htc.num_hidden_layers)
+        except Exception:
+            pass
+    if n_target is None:
+        return False
+    return layer_idx >= int(n_target)
+
+
+def snapshot_mxfp4_experts(layer) -> bool:
+    """Save a compact CPU uint8 snapshot of a raw packed MXFP4 MTP RoutedExperts
+    layer right before Marlin/backend process_weights_after_loading repacks it."""
+    if getattr(layer, "_mtp_raw_mxfp4", None) is not None:
+        return True
+    w13 = getattr(layer, "w13_weight", None)
+    s13 = getattr(layer, "w13_weight_scale", None)
+    w2 = getattr(layer, "w2_weight", None)
+    s2 = getattr(layer, "w2_weight_scale", None)
+    _validate_mxfp4_tensors(w13, s13, w2, s2, non_gated=None)
+    layer._mtp_raw_mxfp4 = dict(
+        w13=w13.detach().to("cpu", dtype=torch.uint8, copy=True).contiguous(),
+        w13_s=s13.detach().view(torch.uint8).to("cpu", copy=True).contiguous(),
+        w2=w2.detach().to("cpu", dtype=torch.uint8, copy=True).contiguous(),
+        w2_s=s2.detach().view(torch.uint8).to("cpu", copy=True).contiguous(),
+    )
+    return True
+
+
+def patch_mxfp4_moe_method(mxfp4_cls, target_num_layers=None):
+    """Wrap `mxfp4_cls.process_weights_after_loading` idempotently so MTP
+    RoutedExperts layers save their pre-Marlin uint8 MXFP4 weights to CPU."""
+    global _TARGET_NUM_LAYERS
+    if target_num_layers is not None:
+        _TARGET_NUM_LAYERS = int(target_num_layers)
+    orig = mxfp4_cls.process_weights_after_loading
+    if getattr(orig, "_mtp_tune_mxfp4_snapshot", False):
+        return mxfp4_cls
+
+    @functools.wraps(orig)
+    def process_weights_after_loading(self, layer, *args, **kwargs):
+        if is_mtp_mxfp4_layer(layer):
+            try:
+                snapshot_mxfp4_experts(layer)
+            except Exception as exc:  # noqa: BLE001 - fail closed later in experts_handle
+                print(f"[suffix mtp-tune] MXFP4 pre-repack snapshot skipped on "
+                      f"{getattr(layer, 'layer_name', type(layer).__name__)}: "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return orig(self, layer, *args, **kwargs)
+
+    process_weights_after_loading._mtp_tune_mxfp4_snapshot = True
+    mxfp4_cls.process_weights_after_loading = process_weights_after_loading
+    return mxfp4_cls
+
+
+def install_mxfp4_snapshot_hook(target_num_layers=None) -> bool:
+    """Install the pre-Marlin MXFP4 snapshot hook on vLLM's Mxfp4MoEMethod."""
+    global _TARGET_NUM_LAYERS
+    if target_num_layers is not None:
+        _TARGET_NUM_LAYERS = int(target_num_layers)
+    try:
+        from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    except Exception:
+        return False
+    patch_mxfp4_moe_method(Mxfp4MoEMethod, target_num_layers=target_num_layers)
+    return True
+
+
+def expert_weights(handle, e, device=None):
+    """(w13, w2) f32 effective weights of local expert e.
+    For gated SwiGLU: w13 [2I, H] as [gate; up], w2 [H, I].
+    For non-gated clamped_relu2_no_mul: w13 [I, H], w2 [H, I]."""
+    kind = handle["kind"]
+    if kind == "nvfp4":
         # serving: g1[e] * (qdq(x, a1g) @ deq(w13)^T), qdq(x, a1g) ~ x * a1g;
         # vLLM's FlashInfer layout stores w13 as [up; gate]
         from suffix_hybrid.kernels.nvfp4_moe import _expert_w
@@ -194,11 +348,17 @@ def expert_weights(handle, e):
         i = w13.shape[0] // 2
         w2 = _expert_w(handle["w2"], handle["w2_sf"], e) * (handle["g2"][e] * handle["a2g"])
         return torch.cat([w13[i:], w13[:i]]), w2
-    if handle["kind"] == "fp8":
+    if kind == "mxfp4":
+        return (_deq_mxfp4_2d(handle["w13"][e], handle["w13_s"][e], device=device),
+                _deq_mxfp4_2d(handle["w2"][e], handle["w2_s"][e], device=device))
+    if kind == "fp8":
         from suffix_hybrid.kernels.fp8_moe import expert_w
         return (expert_w(handle["w13"], handle["w13_s"], e),
                 expert_w(handle["w2"], handle["w2_s"], e))
-    return handle["w13"][e].float(), handle["w2"][e].float()
+    w13, w2 = handle["w13"][e].float(), handle["w2"][e].float()
+    if device is not None and w13.device != device:
+        w13, w2 = w13.to(device, non_blocking=True), w2.to(device, non_blocking=True)
+    return w13, w2
 
 
 def _qdq(x, handle, stage):
@@ -235,14 +395,26 @@ def _tf32():
 
 
 class FrozenExperts(torch.autograd.Function):
-    """y[t] = sum_k tw[t,k] * W2_e (silu(g) * u), [g; u] = W13_e x[t],
+    """Routed experts forward/backward (dx + dtw, no dW):
+    - activation='silu' (default): y[t] = sum_k tw[t,k] * W2_e (silu(g) * u),
+      [g; u] = W13_e x[t]
+    - activation='clamped_relu2_no_mul': y[t] = sum_k tw[t,k] * W2_e
+      (relu(L * tanh(u / L))^2), u = W1_e x[t]
     e = ids[t,k] (local id; off-rank pairs contribute 0)."""
 
     @staticmethod
     def _expert(handle, e, xe):
-        """(w13, w2, g, u, h, y); g / u post-clamp when handle["limit"]
-        (swiglu_limit: silu(min(g, L)) * clamp(u, -L, L))."""
-        w13, w2 = expert_weights(handle, e)
+        """(w13, w2, act_cache, h, y)."""
+        w13, w2 = expert_weights(handle, e, device=xe.device)
+        act = handle.get("activation", "silu")
+        if act == "clamped_relu2_no_mul":
+            lim = float(handle["limit"])
+            u = _qdq(xe, handle, "x") @ w13.T
+            t = torch.tanh(u / lim)
+            h = torch.where(u > 0, (lim * t).square(), torch.zeros_like(u))
+            return w13, w2, (u, t), h, _qdq(h, handle, "h") @ w2.T
+        if act != "silu":
+            raise NotImplementedError(f"Unsupported FrozenExperts activation {act!r}")
         gu = _qdq(xe, handle, "x") @ w13.T
         i = gu.shape[-1] // 2
         g, u = gu[:, :i], gu[:, i:]
@@ -250,7 +422,7 @@ class FrozenExperts(torch.autograd.Function):
         if lim:
             g, u = g.clamp(max=lim), u.clamp(-lim, lim)
         h = F.silu(g) * u
-        return w13, w2, g, u, h, _qdq(h, handle, "h") @ w2.T
+        return w13, w2, (g, u), h, _qdq(h, handle, "h") @ w2.T
 
     @staticmethod
     @_tf32()
@@ -271,6 +443,7 @@ class FrozenExperts(torch.autograd.Function):
     def backward(ctx, dy):
         x, tw, ids = ctx.saved_tensors
         handle = ctx.handle
+        act = handle.get("activation", "silu")
         m, topk = ids.shape
         xf, dyf = x.float(), dy.float()
         dx = torch.zeros_like(xf)
@@ -278,41 +451,99 @@ class FrozenExperts(torch.autograd.Function):
         with torch.no_grad():
             for e, pairs in _groups(ids, handle["w13"].shape[0]).items():
                 rows = pairs // topk
-                w13, w2, g, u, h, y = FrozenExperts._expert(handle, e, xf[rows])
+                w13, w2, cache, h, y = FrozenExperts._expert(handle, e, xf[rows])
                 d = dyf[rows]
                 dtw[pairs] = (d * y).sum(-1)
                 dh = (d * tw.reshape(-1)[pairs, None].float()) @ w2
-                sg = torch.sigmoid(g)
-                dg = dh * u * (sg * (1 + g * (1 - sg)))
-                du = dh * g * sg
-                lim = handle.get("limit")
-                if lim:   # clamped values pass no gradient (g == L / |u| == L: at the clamp)
-                    dg = dg * (g < lim)
-                    du = du * (u.abs() < lim)
-                dx.index_add_(0, rows, torch.cat([dg, du], -1) @ w13)
+                if act == "clamped_relu2_no_mul":
+                    u, t = cache
+                    lim = float(handle["limit"])
+                    dh_du = torch.where(u > 0, 2.0 * lim * t * (1.0 - t * t), torch.zeros_like(u))
+                    dx.index_add_(0, rows, (dh * dh_du) @ w13)
+                else:
+                    g, u = cache
+                    sg = torch.sigmoid(g)
+                    dg = dh * u * (sg * (1 + g * (1 - sg)))
+                    du = dh * g * sg
+                    lim = handle.get("limit")
+                    if lim:   # clamped values pass no gradient (g == L / |u| == L: at the clamp)
+                        dg = dg * (g < lim)
+                        du = du * (u.abs() < lim)
+                    dx.index_add_(0, rows, torch.cat([dg, du], -1) @ w13)
         return dx.to(x.dtype), dtw.view_as(tw).to(tw.dtype), None, None
 
 
-def experts_handle(experts):
+def experts_handle(experts, *, activation=None, limit=None):
     """Frozen routed-experts handle from a vLLM FusedMoE layer (or a test
     fake with the same attribute surface)."""
     # vLLM >= 0.30: MoERunner holds the experts module at .routed_experts
     experts = getattr(experts, "routed_experts", experts)
     if getattr(experts, "enable_eplb", False):
         raise NotImplementedError("EPLB redundant experts not supported")
+    if getattr(experts, "w13_bias", None) is not None or getattr(experts, "w2_bias", None) is not None:
+        raise NotImplementedError("routed expert biases are not supported")
+    raw_act = activation if activation is not None else getattr(experts, "activation", "silu")
+    act = getattr(raw_act, "value", raw_act)
+    if act not in ("silu", "clamped_relu2_no_mul"):
+        raise NotImplementedError(f"routed expert activation {act!r} not supported")
+    if act == "clamped_relu2_no_mul":
+        if limit is None:
+            limit = getattr(experts, "activation_clamped_relu2_limit", None)
+        if limit is None:
+            mc = getattr(experts, "moe_config", None)
+            limit = getattr(mc, "activation_clamped_relu2_limit", None)
+        if limit is None or float(limit) <= 0:
+            raise ValueError(f"clamped_relu2_no_mul requires positive limit, got {limit!r}")
+        limit = float(limit)
+    extra = dict(activation=act)
+    if limit is not None:
+        extra["limit"] = float(limit)
+    non_gated = act == "clamped_relu2_no_mul"
+
+    raw_mxfp4 = getattr(experts, "_mtp_raw_mxfp4", None)
+    if raw_mxfp4 is not None:
+        if not isinstance(raw_mxfp4, dict):
+            raise ValueError(f"invalid _mtp_raw_mxfp4 snapshot type {type(raw_mxfp4).__name__}")
+        rw13, rs13 = raw_mxfp4.get("w13"), raw_mxfp4.get("w13_s")
+        rw2, rs2 = raw_mxfp4.get("w2"), raw_mxfp4.get("w2_s")
+        _validate_mxfp4_tensors(rw13, rs13, rw2, rs2, non_gated=non_gated)
+        return dict(kind="mxfp4", w13=rw13, w13_s=rs13, w2=rw2, w2_s=rs2, **extra)
+
     w13, w2 = experts.w13_weight, experts.w2_weight
     qc = getattr(getattr(experts, "quant_method", None), "moe_quant_config", None)
     if w13.dtype == torch.uint8 and getattr(qc, "quant_dtype", None) == "nvfp4":
+        if non_gated:
+            raise NotImplementedError("NVFP4 non-gated routed experts not supported")
         return dict(kind="nvfp4", w13=w13, w13_sf=qc.w1_scale, w2=w2, w2_sf=qc.w2_scale,
                     g1=qc.g1_alphas.float(), g2=qc.g2_alphas.float(),
-                    a1g=float(qc.a1_gscale.reshape(-1)[0]), a2g=float(qc.a2_gscale.reshape(-1)[0]))
+                    a1g=float(qc.a1_gscale.reshape(-1)[0]), a2g=float(qc.a2_gscale.reshape(-1)[0]),
+                    **extra)
+    if w13.dtype == torch.int32:
+        raise NotImplementedError(
+            "routed expert dtype torch.int32 (Marlin-repacked MXFP4) has no "
+            "_mtp_raw_mxfp4 snapshot; cannot dequantize for functional replay")
+    if w13.dtype == torch.uint8:
+        s13 = getattr(experts, "w13_weight_scale", None)
+        s2 = getattr(experts, "w2_weight_scale", None)
+        _validate_mxfp4_tensors(w13, s13, w2, s2, non_gated=non_gated)
+        return dict(kind="mxfp4", w13=w13, w13_s=s13, w2=w2, w2_s=s2, **extra)
     if w13.dtype.is_floating_point and w13.element_size() >= 2:
-        return dict(kind="float", w13=w13, w2=w2)
+        if (w13.dim() != 3 or w2.dim() != 3 or w13.shape[0] != w2.shape[0]
+                or w13.shape[2] != w2.shape[1]
+                or w13.shape[1] != (w2.shape[2] if non_gated else 2 * w2.shape[2])):
+            raise ValueError(
+                f"float expert shape mismatch for {act}: w13={tuple(w13.shape)}, w2={tuple(w2.shape)}")
+        return dict(kind="float", w13=w13, w2=w2, **extra)
     if w13.dtype == torch.float8_e4m3fn:
         s13 = getattr(experts, "w13_weight_scale_inv", None)
         s2 = getattr(experts, "w2_weight_scale_inv", None)
-        e, two_i, h = w13.shape
-        shape13, shape2 = (e, two_i // 128, h // 128), (e, h // 128, two_i // 256)
+        e, n13, h = w13.shape
+        want_n13 = w2.shape[2] if non_gated else 2 * w2.shape[2]
+        if w2.shape[0] != e or w2.shape[1] != h or n13 != want_n13:
+            raise ValueError(
+                f"FP8 expert shape mismatch for {act}: w13={tuple(w13.shape)}, w2={tuple(w2.shape)}")
+        shape13 = (e, n13 // 128, h // 128)
+        shape2 = (e, w2.shape[1] // 128, w2.shape[2] // 128)
         if s13 is None or tuple(s13.shape) != shape13 or s13.dtype != torch.float32:
             from suffix_hybrid.kernels import fp8_moe
             info, sc = fp8_moe.layer_info(experts, {})
@@ -328,7 +559,7 @@ def experts_handle(experts):
         except Exception:
             pass
         return dict(kind="fp8", w13=w13, w13_s=s13, w2=w2, w2_s=s2, ue8m0=ue8m0,
-                    act_qdq=True)
+                    act_qdq=True, **extra)
     raise NotImplementedError(f"routed expert dtype {w13.dtype} not supported")
 
 
@@ -341,6 +572,57 @@ def gemma_rms(x, w, eps, groups=1):
     xf = x.float().reshape(*shp[:-1], groups, shp[-1] // groups)
     y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
     return (y.reshape(shp) * (1.0 + w.float())).to(x.dtype)
+
+
+def rms_norm(x, w, eps):
+    """Standard RMSNorm: (x * rsqrt(mean(x^2) + eps) * w)."""
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return (y * w.float()).to(x.dtype)
+
+
+def rms_norm_residual(x, residual, w, eps):
+    """Fused residual add + standard RMSNorm matching vLLM RMSNorm(x, residual)."""
+    res_f = x.float() + residual.float()
+    res = res_f.to(x.dtype)
+    y = res_f * torch.rsqrt(res_f.square().mean(-1, keepdim=True) + eps)
+    return (y * w.float()).to(x.dtype), res
+
+
+def clamped_relu2(x, clamp_scale):
+    """relu(clamp_scale * tanh(x.float() / clamp_scale))^2."""
+    s = float(clamp_scale)
+    c = s * torch.tanh(x.float() / s)
+    return F.relu(c).square().to(x.dtype)
+
+
+def _check_rms_norm(mod, label):
+    if mod is None:
+        raise ValueError(f"missing RMSNorm {label}")
+    if "gemma" in type(mod).__name__.lower():
+        raise NotImplementedError(f"{label} uses unsupported norm {type(mod).__name__}")
+    w = getattr(mod, "weight", None)
+    eps = getattr(mod, "variance_epsilon", None)
+    if w is None or w.dim() != 1 or eps is None or float(eps) <= 0:
+        raise ValueError(f"{label} ({type(mod).__name__}) is not a valid RMSNorm")
+    return float(eps)
+
+
+def _shard_eagle_inputs(inputs_embeds, hidden_states, tp_rank, tp_size):
+    """Slice `[inputs_embeds, hidden_states]` for this TP rank without a full cat."""
+    hidden_size = inputs_embeds.shape[-1]
+    total_size = 2 * hidden_size
+    if total_size % tp_size != 0:
+        raise ValueError(f"2 * hidden_size ({total_size}) not divisible by tp_size ({tp_size})")
+    shard_size = total_size // tp_size
+    start = tp_rank * shard_size
+    end = start + shard_size
+    if end <= hidden_size:
+        return inputs_embeds[..., start:end]
+    if start >= hidden_size:
+        return hidden_states[..., start - hidden_size:end - hidden_size]
+    return torch.cat(
+        (inputs_embeds[..., start:], hidden_states[..., :end - hidden_size]), dim=-1)
 
 
 def rope_neox(x, cos_sin, rotary_dim):
@@ -427,18 +709,16 @@ def vocab_parallel_argmax(local, start, group):
 
 
 # ---------------------------------------------------------------------------
-# Qwen4Exp MTP (vllm/models/qwen4_exp/nvidia/mtp.py @ v0.30.0)
+# shared functional base + MTP model families
 # ---------------------------------------------------------------------------
-class Qwen4ExpFunctional:
+class _MTPFunctionalBase:
     def __init__(self, model, group=None):
         self.m, self.mp = model, model.model
         self.g = group or SingleGroup()
-        self.eps = float(self.mp.pre_fc_norm_embedding.variance_epsilon)
         self._const = {}
         self.head = model.lm_head
         self.vstart, self.vend = _vocab_range(self.head, self.g)
-        layer = self.mp.layers[0]
-        self.experts = experts_handle(layer.mlp.experts)
+        self.soft_cap = None
 
     # frozen small tensors: detached normal-tensor copies (vLLM params may be
     # inference tensors, which autograd refuses to save)
@@ -473,6 +753,29 @@ class Qwen4ExpFunctional:
             if kind == "col" and getattr(layer, "gather_output", False):
                 y = gather_from_tp(y, self.g)
         return y.reshape(*lead, y.shape[-1])
+
+    def logits_local(self, x):
+        # vocab-parallel head = column-parallel over the vocab: the replicated
+        # hidden's grad is the SUM of every rank's vocab slice
+        y = FrozenLinear.apply(copy_to_tp(x, self.g), self.head)
+        if self.soft_cap is not None:
+            sc = self.soft_cap
+            y = (sc * torch.tanh(y.float() / sc)).to(y.dtype)
+        n_org = self.vend - self.vstart
+        if y.shape[-1] > n_org:     # vocab padding rows of the shard
+            y = torch.cat([y[..., :n_org], torch.full_like(y[..., n_org:], float("-inf"))], -1)
+        return y
+
+
+# ---------------------------------------------------------------------------
+# Qwen4Exp MTP (vllm/models/qwen4_exp/nvidia/mtp.py @ v0.30.0)
+# ---------------------------------------------------------------------------
+class Qwen4ExpFunctional(_MTPFunctionalBase):
+    def __init__(self, model, group=None):
+        super().__init__(model, group)
+        self.eps = float(self.mp.pre_fc_norm_embedding.variance_epsilon)
+        layer = self.mp.layers[0]
+        self.experts = experts_handle(layer.mlp.experts)
 
     def hc_combine_and_mix(self, hc, res, block, inj, params):
         n, c, hs = res.shape[0], hc.hc_count, hc.hidden_size
@@ -555,20 +858,288 @@ class Qwen4ExpFunctional:
         multi, sample, _ = self.hc_combine_and_mix(mp.hyper_connection_mixer, hid, mo, inj, params)
         return sample, multi
 
-    def logits_local(self, x):
-        # vocab-parallel head = column-parallel over the vocab: the replicated
-        # hidden's grad is the SUM of every rank's vocab slice
-        y = FrozenLinear.apply(copy_to_tp(x, self.g), self.head)
-        n_org = self.vend - self.vstart
-        if y.shape[-1] > n_org:     # vocab padding rows of the shard
-            y = torch.cat([y[..., :n_org], torch.full_like(y[..., n_org:], float("-inf"))], -1)
-        return y
+
+# ---------------------------------------------------------------------------
+# MistralLarge5 MTP (nemochonk_vllm/model/mtp.py: NemoChonk sequential MTP)
+# ---------------------------------------------------------------------------
+class MistralLarge5MTPFunctional(_MTPFunctionalBase):
+    def __init__(self, model, group=None):
+        super().__init__(model, group)
+        mp = self.mp
+        cfg = getattr(mp, "config", None) or getattr(model, "config", None)
+        if cfg is None:
+            raise ValueError("MistralLarge5MTP missing config")
+        if int(getattr(cfg, "num_residual_streams", 1) or 1) != 1:
+            raise NotImplementedError(
+                f"MistralLarge5MTP expects num_residual_streams=1, got "
+                f"{getattr(cfg, 'num_residual_streams', None)!r}")
+        hidden_act = getattr(cfg, "hidden_act", "clamped_relu2")
+        if hidden_act not in (None, "clamped_relu2"):
+            raise NotImplementedError(f"Unsupported ML5 MTP hidden_act={hidden_act!r}")
+
+        norm_strategy = getattr(cfg, "mtp_norm_strategy", "eagle")
+        if norm_strategy not in ("eagle", "megatron"):
+            raise NotImplementedError(f"Unsupported ML5 MTP norm_strategy={norm_strategy!r}")
+        norm_e = getattr(mp, "norm_e", None)
+        norm_h = getattr(mp, "norm_h", None)
+        if norm_strategy == "megatron":
+            self._norm_e_eps = _check_rms_norm(norm_e, "model.norm_e")
+            self._norm_h_eps = _check_rms_norm(norm_h, "model.norm_h")
+        else:
+            if norm_e is not None or norm_h is not None:
+                raise ValueError("mtp_norm_strategy='eagle' expects norm_e=norm_h=None")
+            self._norm_e_eps = self._norm_h_eps = None
+
+        self._norm_eps = _check_rms_norm(getattr(mp, "norm", None), "model.norm")
+        if not hasattr(mp, "eagle_linear"):
+            raise ValueError("MistralLarge5MTP missing model.eagle_linear")
+        hidden_size = int(cfg.hidden_size)
+        ek, en = in_out(mp.eagle_linear)
+        etp = int(getattr(mp.eagle_linear, "tp_size", 1) or 1)
+        if ek * etp != 2 * hidden_size or en != hidden_size:
+            raise ValueError(
+                f"eagle_linear partition ({ek}, {en}) @ tp={etp} incompatible with "
+                f"hidden_size={hidden_size}")
+
+        lp = getattr(model, "logits_processor", None)
+        if lp is not None and float(getattr(lp, "scale", 1.0)) != 1.0:
+            raise NotImplementedError(
+                f"Unsupported logits_processor.scale={getattr(lp, 'scale', None)!r}")
+        soft_cap = getattr(lp, "soft_cap", None) if lp is not None else None
+        if soft_cap is None:
+            soft_cap = getattr(cfg, "softmax_tanh_gating", None)
+        if soft_cap is not None:
+            sc = float(soft_cap)
+            if sc < 0:
+                raise ValueError(f"Invalid negative soft_cap={sc!r}")
+            self.soft_cap = sc if sc > 0 else None
+
+        self.layer_offset = int(mp.layer_offset)
+        self.num_layers = int(cfg.num_hidden_layers)
+        if self.num_layers < 1:
+            raise ValueError(f"MistralLarge5MTP requires >= 1 layer, got {self.num_layers}")
+        self.layer_keys = [str(self.layer_offset + i) for i in range(self.num_layers)]
+        if len(mp.layers) != self.num_layers or any(k not in mp.layers for k in self.layer_keys):
+            raise ValueError(
+                f"MistralLarge5MTP layers keys {sorted(mp.layers.keys())} != {self.layer_keys}")
+
+        self._layer_meta = {}
+        for key in self.layer_keys:
+            layer = mp.layers[key]
+            in_eps = _check_rms_norm(getattr(layer, "input_layernorm", None),
+                                     f"layers.{key}.input_layernorm")
+            post_eps = _check_rms_norm(getattr(layer, "post_attention_layernorm", None),
+                                       f"layers.{key}.post_attention_layernorm")
+            sa = layer.self_attn
+            if getattr(sa, "rotary_emb", None) is not None:
+                raise NotImplementedError(f"layers.{key}.self_attn has rotary_emb (expected NoPE)")
+            if getattr(sa, "q_norm", None) is not None or getattr(sa, "k_norm", None) is not None:
+                raise NotImplementedError(f"layers.{key}.self_attn has q_norm/k_norm (unsupported)")
+            nh, nkv, hd = int(sa.num_heads), int(sa.num_kv_heads), int(sa.head_dim)
+            vhd = int(getattr(sa, "v_head_dim", hd))
+            if nh % nkv != 0:
+                raise ValueError(f"layers.{key}.self_attn num_heads={nh} not divisible by {nkv}")
+            _, qkv_n = in_out(sa.qkv_proj)
+            if nh * hd + nkv * hd + nkv * vhd != qkv_n:
+                raise ValueError(
+                    f"layers.{key}.self_attn qkv_proj out={qkv_n} != "
+                    f"{nh * hd} + {nkv * hd} + {nkv * vhd}")
+
+            mlp = layer.mlp
+            if hasattr(mlp, "experts"):
+                if getattr(mlp, "shortcut_wide_residual", None) is not None:
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp has shortcut_wide_residual (unsupported in MTP)")
+                has_shortcut = bool(getattr(layer, "has_shortcut", False))
+                shortcut_norm = getattr(mlp, "shortcut_norm", None)
+                if has_shortcut:
+                    shortcut_eps = _check_rms_norm(shortcut_norm, f"layers.{key}.mlp.shortcut_norm")
+                else:
+                    if shortcut_norm is not None:
+                        raise ValueError(
+                            f"layers.{key} has_shortcut=False but mlp.shortcut_norm is set")
+                    shortcut_eps = None
+                routed_norm_eps = _check_rms_norm(
+                    getattr(mlp, "routed_expert_norm", None),
+                    f"layers.{key}.mlp.routed_expert_norm")
+                se = mlp.shared_experts
+                if float(se.clamp_scale) <= 0:
+                    raise ValueError(f"layers.{key}.mlp.shared_experts invalid clamp_scale={se.clamp_scale!r}")
+                if not getattr(se.w2, "reduce_results", True):
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp.shared_experts.w2 reduce_results=False not supported")
+                ex = getattr(mlp.experts, "routed_experts", mlp.experts)
+                crf = getattr(ex, "custom_routing_function", None)
+                if crf is None:
+                    crf = getattr(getattr(ex, "router", None), "custom_routing_function", None)
+                crf_kw = crf.keywords if isinstance(crf, functools.partial) else {}
+                scoring_func = getattr(ex, "scoring_func", getattr(cfg, "scoring_func", "sigmoid"))
+                routed_scale = float(crf_kw.get(
+                    "routed_scale",
+                    getattr(ex, "routed_scaling_factor", getattr(cfg, "routed_scaling_factor", 1.0))))
+                bias_space = crf_kw.get("bias_space", getattr(cfg, "router_bias_space", "logit"))
+                renormalize = bool(getattr(ex, "renormalize", getattr(cfg, "norm_topk_prob", True)))
+                if scoring_func not in ("sigmoid", "softmax"):
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp unsupported scoring_func={scoring_func!r}")
+                if bias_space not in ("logit", "score"):
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp unsupported router_bias_space={bias_space!r}")
+                if scoring_func == "sigmoid" and not renormalize:
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp sigmoid routing requires renormalize=True")
+                if (scoring_func == "softmax"
+                        and getattr(mlp, "router_biases", None) is not None
+                        and bias_space != "score"):
+                    raise ValueError(
+                        f"layers.{key}.mlp softmax routing with router_biases requires bias_space='score'")
+                clamp_scale = float(getattr(cfg, "activation_tanh_clamp_scale", se.clamp_scale))
+                handle = experts_handle(mlp.experts, activation="clamped_relu2_no_mul",
+                                        limit=clamp_scale)
+                self._layer_meta[key] = dict(
+                    in_eps=in_eps, post_eps=post_eps, is_moe=True, has_shortcut=has_shortcut,
+                    shortcut_eps=shortcut_eps, routed_norm_eps=routed_norm_eps,
+                    scoring_func=scoring_func, routed_scale=routed_scale,
+                    bias_space=bias_space, renormalize=renormalize, experts=handle)
+            elif hasattr(mlp, "w1") and hasattr(mlp, "w2") and hasattr(mlp, "clamp_scale"):
+                if float(mlp.clamp_scale) <= 0:
+                    raise ValueError(f"layers.{key}.mlp invalid clamp_scale={mlp.clamp_scale!r}")
+                if not getattr(mlp.w2, "reduce_results", True):
+                    raise NotImplementedError(
+                        f"layers.{key}.mlp.w2 reduce_results=False not supported")
+                self._layer_meta[key] = dict(
+                    in_eps=in_eps, post_eps=post_eps, is_moe=False, has_shortcut=False)
+            else:
+                raise NotImplementedError(
+                    f"layers.{key}.mlp ({type(mlp).__name__}) not supported by MistralLarge5MTPFunctional")
+
+    @staticmethod
+    def _layer_attn(attn, idx):
+        cache = getattr(attn, "_per_layer", None)
+        if cache is None:
+            cache = {}
+            attn._per_layer = cache
+        if idx not in cache:
+            cache[idx] = WindowAttention(attn.b, attn.t)
+        return cache[idx]
+
+    def attention(self, sa, x, attn, params):
+        n = x.shape[0]
+        nh, nkv, hd = int(sa.num_heads), int(sa.num_kv_heads), int(sa.head_dim)
+        vhd = int(getattr(sa, "v_head_dim", hd))
+        qkv = self.lin(sa.qkv_proj, x, params)
+        q, k, v = qkv.split([nh * hd, nkv * hd, nkv * vhd], dim=-1)
+        o = attn(q.reshape(n, nh, hd), k.reshape(n, nkv, hd), v.reshape(n, nkv, vhd),
+                 float(sa.scaling)).to(x.dtype)
+        return self.lin(sa.o_proj, o.reshape(n, nh * vhd), params)
+
+    def dense_mlp(self, mlp, x, params):
+        h = self.lin(mlp.w1, x, params)
+        h = clamped_relu2(h, mlp.clamp_scale)
+        return self.lin(mlp.w2, h, params)
+
+    def moe(self, mlp, meta, ffn_input, routed_in, params):
+        ex = getattr(mlp.experts, "routed_experts", mlp.experts)
+        if (getattr(mlp.gate, "force_fp32_compute", False)
+                and dense_weight(mlp.gate, routed_in.shape[-1]) is not None):
+            bias = getattr(mlp.gate, "bias", None)
+            logits = F.linear(
+                routed_in.float(),
+                self.c(mlp.gate.weight).float(),
+                None if bias is None else self.c(bias).float(),
+            )
+            lora = getattr(mlp.gate, "_mtp_lora", None)
+            if lora is not None:
+                ab = params.get(lora.name) if params is not None else None
+                logits = logits + (
+                    lora.delta(routed_in) if ab is None else lora.delta(routed_in, *ab)).float()
+        else:
+            logits = self.lin(mlp.gate, routed_in, params).float()
+        scores = (torch.sigmoid(logits) if meta["scoring_func"] == "sigmoid"
+                  else torch.softmax(logits, dim=-1))
+        rb = getattr(mlp, "router_biases", None)
+        if rb is not None:
+            bf = self.c(rb).float()
+            keys = (logits + bf) if meta["bias_space"] == "logit" else (scores + bf)
+        else:
+            keys = scores
+        ids = torch.topk(keys.detach(), k=int(ex.top_k), dim=-1).indices
+        tw = scores.gather(-1, ids)
+        if meta["renormalize"]:
+            tw = tw / tw.sum(dim=-1, keepdim=True)
+        tw = tw * meta["routed_scale"]
+
+        latent = self.lin(mlp.routed_expert_down_proj, routed_in, params)
+        emap = getattr(ex, "expert_map", None)
+        local = ids if emap is None else emap.to(ids.device)[ids]
+        partial = FrozenExperts.apply(
+            copy_to_tp(latent, self.g), copy_to_tp(tw, self.g), local, meta["experts"])
+        routed_out = reduce_from_tp(partial, self.g)
+        routed_out = rms_norm(
+            routed_out, self.c(mlp.routed_expert_norm.weight), meta["routed_norm_eps"])
+        routed_out = self.lin(mlp.routed_expert_up_proj, routed_out, params)
+        shared_out = self.dense_mlp(mlp.shared_experts, ffn_input, params)
+        return routed_out + shared_out
+
+    def _layer(self, layer, key, hidden_states, residual, attn, params):
+        meta = self._layer_meta[key]
+        if residual is None:
+            residual = hidden_states
+            normed_attn = rms_norm(
+                hidden_states, self.c(layer.input_layernorm.weight), meta["in_eps"])
+        else:
+            normed_attn, residual = rms_norm_residual(
+                hidden_states, residual, self.c(layer.input_layernorm.weight), meta["in_eps"])
+        shortcut_in = residual if meta["has_shortcut"] else None
+        attn_out = self.attention(layer.self_attn, normed_attn, attn, params)
+        normed_ffn, residual = rms_norm_residual(
+            attn_out, residual, self.c(layer.post_attention_layernorm.weight), meta["post_eps"])
+        if meta["is_moe"]:
+            mlp = layer.mlp
+            if meta["has_shortcut"]:
+                routed_in = rms_norm(
+                    shortcut_in, self.c(mlp.shortcut_norm.weight), meta["shortcut_eps"])
+            else:
+                routed_in = normed_ffn
+            ffn_out = self.moe(mlp, meta, normed_ffn, routed_in, params)
+        else:
+            ffn_out = self.dense_mlp(layer.mlp, normed_ffn, params)
+        return ffn_out, residual
+
+    def step(self, h, tok, pos, attn, params=None):
+        """One MTP forward over N rows -> (logit hidden [N,H], next hidden [N,H])."""
+        del pos   # SparseMQA is NoPE
+        mp = self.mp
+        with torch.no_grad():
+            e = mp.embed_input_ids(tok)
+        if mp.norm_e is not None:
+            e = rms_norm(e, self.c(mp.norm_e.weight), self._norm_e_eps)
+            h = rms_norm(h, self.c(mp.norm_h.weight), self._norm_h_eps)
+        if tp_kind(mp.eagle_linear) == "row":
+            tp_rank = int(getattr(mp.eagle_linear, "tp_rank", self.g.rank_in_group))
+            tp_size = int(getattr(mp.eagle_linear, "tp_size", self.g.world_size))
+            proj_in = _shard_eagle_inputs(
+                copy_to_tp(e, self.g), copy_to_tp(h, self.g), tp_rank, tp_size)
+        else:
+            proj_in = torch.cat((e, h), dim=-1)
+        x = self.lin(mp.eagle_linear, proj_in, params)
+        residual = None
+        for idx, key in enumerate(self.layer_keys):
+            layer_attn = attn if idx == 0 else self._layer_attn(attn, idx)
+            x, residual = self._layer(mp.layers[key], key, x, residual, layer_attn, params)
+        if residual is not None:
+            x, _ = rms_norm_residual(x, residual, self.c(mp.norm.weight), self._norm_eps)
+        else:
+            x = rms_norm(x, self.c(mp.norm.weight), self._norm_eps)
+        return x, x
 
 
 def build_functional(model, group=None):
     mp = getattr(model, "model", None)
     if mp is not None and hasattr(mp, "hyper_connection_mixer") and hasattr(mp, "fc_hidden"):
         return Qwen4ExpFunctional(model, group)
+    if mp is not None and hasattr(mp, "eagle_linear") and hasattr(mp, "layer_offset"):
+        return MistralLarge5MTPFunctional(model, group)
     raise NotImplementedError(
         f"MTP functional replay not implemented for {type(model).__name__} "
         "(GLM-5.3 = DeepseekV32MTP: MLA + DSA, phase 2)")
@@ -680,9 +1251,7 @@ class Trainer:
                 (loss / self.accum).backward()
         self.micro += 1
         if self.micro % self.accum == 0:
-            reps = [(l, self.params[name][0 if l.replicated_factor() == "A" else 1])
-                    for name, l in self.loras.items() if l.replicated_factor()]
-            allreduce_grads(reps, self.fam.g)
+            allreduce_lora_grads(self.loras, self.params, self.fam.g)
             flat = [p for ab in self.params.values() for p in ab]
             torch.nn.utils.clip_grad_norm_(flat, self.clip)
             self.opt.step()
