@@ -330,14 +330,23 @@ BUILD_SCHED_META_NEW = (
     "                metadata = get_paged_mqa_logits_metadata(\n"
 )
 
-UPDATE_SCHED_META_OLD = (
-    "        if current_platform.is_cuda() and has_deep_gemm():\n"
-    "            schedule_metadata = get_paged_mqa_logits_metadata(\n"
+UPDATE_SCHED_META_VARIANTS = (
+    (
+        "        if current_platform.is_cuda() and has_deep_gemm():\n"
+        "            # One slot per SM: drafts decode one token, so no KV multicast.\n"
+        "            schedule_metadata = get_paged_mqa_logits_metadata(\n",
+        "        if current_platform.is_cuda() and has_deep_gemm() and _suffix_need_schedule_metadata():\n"
+        "            # One slot per SM: drafts decode one token, so no KV multicast.\n"
+        "            schedule_metadata = get_paged_mqa_logits_metadata(\n",
+    ),
+    (
+        "        if current_platform.is_cuda() and has_deep_gemm():\n"
+        "            schedule_metadata = get_paged_mqa_logits_metadata(\n",
+        "        if current_platform.is_cuda() and has_deep_gemm() and _suffix_need_schedule_metadata():\n"
+        "            schedule_metadata = get_paged_mqa_logits_metadata(\n",
+    ),
 )
-UPDATE_SCHED_META_NEW = (
-    "        if current_platform.is_cuda() and has_deep_gemm() and _suffix_need_schedule_metadata():\n"
-    "            schedule_metadata = get_paged_mqa_logits_metadata(\n"
-)
+UPDATE_SCHED_META_OLD, UPDATE_SCHED_META_NEW = UPDATE_SCHED_META_VARIANTS[1]
 
 INDEXER_ANCHORS = (
     ("supports_native_decode_def", "def _supports_native_decode(next_n: int) -> bool:\n"),
@@ -348,7 +357,6 @@ INDEXER_ANCHORS = (
     ("decode_seq_lens_buf", "        self.decode_seq_lens_buffer = torch.zeros(\n"),
     ("sched_meta_buf", "        self.scheduler_metadata_buffer = torch.empty(\n"),
     ("build_sched_meta", BUILD_SCHED_META_OLD),
-    ("update_sched_meta", UPDATE_SCHED_META_OLD),
 )
 
 _REQUIRED_MODULE_ATTRS = (
@@ -374,10 +382,17 @@ def check_indexer_source(src: str) -> dict[str, str]:
         for name, anchor in INDEXER_ANCHORS
         if src.count(anchor) != 1
     ]
+    matched_update = [
+        (old, new) for old, new in UPDATE_SCHED_META_VARIANTS if src.count(old) == 1
+    ]
+    if len(matched_update) != 1:
+        counts = [src.count(old) for old, _ in UPDATE_SCHED_META_VARIANTS]
+        bad.append(f"update_sched_meta: expected 1 matching variant, found counts={counts}")
     if bad:
         raise PatchDriftError(
             "indexer.py does not match pinned anchors: " + "; ".join(bad)
         )
+    update_old, update_new = matched_update[0]
 
     tree = ast.parse(src)
     cls = next(
@@ -405,7 +420,7 @@ def check_indexer_source(src: str) -> dict[str, str]:
         raise PatchDriftError(
             "build_sched_meta anchor not inside DeepseekV32IndexerMetadataBuilder.build"
         )
-    if update_src.count(UPDATE_SCHED_META_OLD) != 1:
+    if update_src.count(update_old) != 1:
         raise PatchDriftError(
             "update_sched_meta anchor not inside "
             "DeepseekV32IndexerMetadataBuilder.update_draft_decode_metadata"
@@ -416,7 +431,7 @@ def check_indexer_source(src: str) -> dict[str, str]:
             build_src.replace(BUILD_SCHED_META_OLD, BUILD_SCHED_META_NEW)
         ),
         "update_draft_decode_metadata": textwrap.dedent(
-            update_src.replace(UPDATE_SCHED_META_OLD, UPDATE_SCHED_META_NEW)
+            update_src.replace(update_old, update_new)
         ),
     }
     for name, body in rewritten.items():
@@ -558,16 +573,19 @@ def apply(indexer_mod=None) -> bool:
                 and indexer_mod.has_deep_gemm()
                 and _need_schedule_metadata()
             ):
+                num_sms = getattr(self, "num_sms", None)
+                if num_sms is None:
+                    num_sms = indexer_mod.get_num_sms()
                 metadata = indexer_mod.get_paged_mqa_logits_metadata(
                     seq_lens_2d,
                     self.kv_cache_spec.num_states,
-                    self.num_sms,
+                    num_sms,
                     indices=None,
                 )
                 schedule_metadata = self.scheduler_metadata_buffer[: metadata.shape[0]]
                 schedule_metadata[:] = metadata
 
-            decode_metadata = decode_meta_cls(
+            decode_kwargs = dict(
                 block_table=common_attn_metadata.block_table_tensor[:num_reqs, ...],
                 seq_lens=seq_lens_2d,
                 decode_lens=decode_lens,
@@ -579,6 +597,9 @@ def apply(indexer_mod=None) -> bool:
                 decode_is_uniform=True,
                 write_max_decode_len=max_query_len,
             )
+            if hasattr(decode_meta_cls, "__dataclass_fields__") and "query_start_loc" in decode_meta_cls.__dataclass_fields__:
+                decode_kwargs["query_start_loc"] = common_attn_metadata.query_start_loc[: num_reqs + 1]
+            decode_metadata = decode_meta_cls(**decode_kwargs)
 
             return indexer_meta_cls(
                 seq_lens=common_attn_metadata.seq_lens,

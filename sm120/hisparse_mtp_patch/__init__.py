@@ -843,6 +843,7 @@ def enable_split(runtime, rt, pass_rows: int, rows: int, top_k: int) -> int:
     group._suffix_states = [runtime._SharedTopKState(rt.device, cap, top_k)
                             for _ in range(passes - 1)]
     group._suffix_ids = torch.empty((passes, cap), dtype=torch.int32, device=rt.device)
+    group._suffix_row_indices = torch.arange(cap, dtype=torch.int32, device=rt.device)
     rt.max_union_rows = pass_rows * top_k
     return passes
 
@@ -861,7 +862,8 @@ def prepare_runtime(rt_src: str, ig_src) -> tuple:
 
 def install_split(runtime, auto: bool = True) -> None:
     """Replace the stock shared-memory check and wrap HiSparseRuntime.__init__ /
-    _resolve_residency / _swap_rows on the live class (see the block comment).
+    _launch_residency_kernel (or _resolve_residency) / _swap_rows on the live
+    class (see the block comment).
     auto=False (own-resolver oracle): only the pass wrappers, inert until
     enable_split() is called on a runtime."""
     import torch
@@ -870,7 +872,16 @@ def install_split(runtime, auto: bool = True) -> None:
         return
 
     cls = runtime.HiSparseRuntime
-    orig_init, orig_resolve, orig_swap = cls.__init__, cls._resolve_residency, cls._swap_rows
+    if hasattr(cls, "_launch_residency_kernel"):
+        resolve_name = "_launch_residency_kernel"
+    elif hasattr(cls, "_resolve_residency"):
+        resolve_name = "_resolve_residency"
+    else:
+        raise PatchDriftError(
+            "HiSparseRuntime has neither '_launch_residency_kernel' nor "
+            "'_resolve_residency'; cannot install residency split"
+        )
+    orig_init, orig_resolve, orig_swap = cls.__init__, getattr(cls, resolve_name), cls._swap_rows
     stats = runtime.__dict__.setdefault(SPLIT_STATS, {"split_groups": 0, "pass_rows": 0, "passes": 1})
 
     def available(device) -> int:
@@ -907,8 +918,11 @@ def install_split(runtime, auto: bool = True) -> None:
         if not r:
             return orig_resolve(self, **kw)
         n = kw["topk_indices"].shape[0]
-        ids, rows_sl = kw["req_id_per_token"], kw["shared_rows"]
-        pass_of = residency_passes(ids, group.row_indices[:n], r, len(group._suffix_states) + 1)
+        ids, rows_sl = kw["req_id_per_token"][:n], kw["shared_rows"]
+        row_indices = getattr(group, "_suffix_row_indices", None)
+        if row_indices is None:
+            row_indices = group.row_indices
+        pass_of = residency_passes(ids, row_indices[:n], r, len(group._suffix_states) + 1)
         shared = group.shared_topk
         out = kw.get("attention_indices_out")
         out = shared.physical_topk_indices[rows_sl] if out is None else out
@@ -944,7 +958,7 @@ def install_split(runtime, auto: bool = True) -> None:
             finally:
                 group.shared_topk = shared
 
-    wrappers = [("_resolve_residency", _resolve_residency), ("_swap_rows", _swap_rows)]
+    wrappers = [(resolve_name, _resolve_residency), ("_swap_rows", _swap_rows)]
     if auto:
         runtime._check_residency_shared_memory = check
         wrappers.append(("__init__", __init__))

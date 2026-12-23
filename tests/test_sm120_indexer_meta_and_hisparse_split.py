@@ -854,3 +854,132 @@ def test_ml5_dsa_indexer_g5_triton_ast_and_g4_preserved():
     assert "tl.reshape(weighted, (4, 4, BLOCK_N))" in src
     assert "tl.reshape(weighted, (8, 4, BLOCK_N))" in src
     assert "g_offs < 5" in src
+
+
+def test_hisparse_split_bbeefbde_launch_residency_kernel_and_no_row_indices():
+    """vLLM nightly bbeefbde renamed _resolve_residency -> _launch_residency_kernel
+    and removed HiSparseIndexGroup.row_indices."""
+    calls: list[tuple[int, torch.Tensor]] = []
+
+    class _FakeSharedTopK:
+        def __init__(self, _dev, cap, top_k):
+            self.physical_topk_indices = torch.full((cap, top_k), -1, dtype=torch.int32)
+            self.valid_topk_counts = torch.zeros((cap,), dtype=torch.int32)
+
+    class _FakeGroup:
+        def __init__(self, cap, top_k):
+            self.shared_topk = _FakeSharedTopK("cpu", cap, top_k)
+
+    class _FakeRuntime:
+        def __init__(self, config, *a, **kw):
+            self.device = torch.device("cpu")
+            self.is_group_leader = True
+            self.max_union_rows = config.max_union_rows
+            self.index_group = _FakeGroup(cap=16, top_k=config.top_k)
+
+        def _launch_residency_kernel(self, **kw):
+            ids = kw["req_id_per_token"]
+            sl = kw["shared_rows"]
+            calls.append((len(calls), ids.clone()))
+            active = ids >= 0
+            out = kw.get("attention_indices_out")
+            if out is None:
+                out = self.index_group.shared_topk.physical_topk_indices[sl]
+            # Fill each active row with its row index + 100 for exact pass merge verification.
+            for idx in range(ids.shape[0]):
+                if active[idx]:
+                    out[idx].fill_(idx + 100)
+
+        def _swap_rows(self, shared_rows):
+            pass
+
+    rt_mod = types.SimpleNamespace(
+        HiSparseRuntime=_FakeRuntime,
+        _SharedTopKState=_FakeSharedTopK,
+        _check_residency_shared_memory=lambda *_a, **_kw: None,
+        get_max_shared_memory_bytes=lambda _i: 101376,
+    )
+    HS.install_split(rt_mod, auto=True)
+    cfg = types.SimpleNamespace(top_k=4, device_buffer_size=24, max_union_rows=20)
+    rt = rt_mod.HiSparseRuntime(cfg)
+    passes = HS.enable_split(rt_mod, rt, pass_rows=4, rows=5, top_k=4)
+    assert passes == 2
+    assert hasattr(rt.index_group, "_suffix_row_indices")
+
+    # Pass an oversized req_id_per_token buffer (12 > n=10) as bbeefbde does.
+    ids_full = torch.tensor([0, 0, 0, 0, 0, 1, 1, 1, 1, 1, -1, -1], dtype=torch.int32)
+    topk = torch.zeros((10, 4), dtype=torch.int32)
+    rt._launch_residency_kernel(
+        device_handle=None,
+        req_id_per_token=ids_full,
+        num_valid_rows=None,
+        block_table=None,
+        topk_indices=topk,
+        block_size=64,
+        shared_rows=slice(0, 10),
+    )
+    assert len(calls) == 2
+    # Pass 0 owns rows 0..3 and 5..8; pass 1 owns rows 4 and 9.
+    assert calls[0][1].tolist() == [0, 0, 0, 0, -1, 1, 1, 1, 1, -1]
+    assert calls[1][1].tolist() == [-1, -1, -1, -1, 0, -1, -1, -1, -1, 1]
+    got = rt.index_group.shared_topk.physical_topk_indices[:10, 0].tolist()
+    assert got == [100 + i for i in range(10)]
+
+    # Fail closed if neither method exists.
+    bad_mod = types.SimpleNamespace(
+        HiSparseRuntime=type("BadRT", (), {"__init__": lambda self: None, "_swap_rows": lambda self, s: None}),
+    )
+    with pytest.raises(HS.PatchDriftError):
+        HS.install_split(bad_mod, auto=True)
+
+
+def test_indexer_meta_fast_bbeefbde_comment_anchor_and_query_start_loc(tmp_path, monkeypatch):
+    """vLLM nightly bbeefbde added a comment above schedule_metadata in
+    update_draft_decode_metadata, added query_start_loc to DecodeMetadata, and
+    replaced self.num_sms with get_num_sms()."""
+    src_text = INDEXER_FIXTURE.read_text().replace(
+        META.UPDATE_SCHED_META_OLD,
+        "        if current_platform.is_cuda() and has_deep_gemm():\n"
+        "            # One slot per SM: drafts decode one token, so no KV multicast.\n"
+        "            schedule_metadata = get_paged_mqa_logits_metadata(\n",
+    )
+    rewritten = META.check_indexer_source(src_text)
+    assert "_suffix_need_schedule_metadata()" in rewritten["update_draft_decode_metadata"]
+    assert "# One slot per SM:" in rewritten["update_draft_decode_metadata"]
+
+    # Also test apply() + _fast_build when decode_meta_cls has query_start_loc
+    # and builder lacks self.num_sms (falls back to indexer_mod.get_num_sms()).
+    mod, _ = _load_indexer_fixture_module(tmp_path, monkeypatch)
+    src_file = Path(mod.__file__)
+    src_file.write_text(src_text)
+
+    @dataclass
+    class _DecodeMetaWithQSL(mod.DeepSeekV32IndexerDecodeMetadata):
+        query_start_loc: torch.Tensor | None = None
+
+    mod.DeepSeekV32IndexerDecodeMetadata = _DecodeMetaWithQSL
+    mod.get_num_sms = lambda: 128
+
+    monkeypatch.setenv(META.GATE_ENV, "1")
+    monkeypatch.setenv("SUFFIX_ML5_INDEXER", "1")
+    monkeypatch.setattr(META, "is_sm120", lambda: True)
+    assert META.apply(mod) is True
+
+    builder = _make_builder(mod, num_spec_tokens=3)
+    if hasattr(builder, "num_sms"):
+        delattr(builder, "num_sms")
+    cam = _FakeCommonAttnMetadata(
+        num_reqs=2,
+        num_actual_tokens=8,
+        max_query_len=4,
+        max_seq_len=64,
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 8], dtype=torch.int32),
+        seq_lens=torch.tensor([32, 48], dtype=torch.int32),
+        slot_mapping=torch.arange(8, dtype=torch.int64),
+        block_table_tensor=torch.zeros((2, 32), dtype=torch.int32),
+    )
+    out = builder.build(0, cam)
+    assert out.decode is not None
+    assert out.decode.query_start_loc is not None
+    assert out.decode.query_start_loc.tolist() == [0, 4, 8]
