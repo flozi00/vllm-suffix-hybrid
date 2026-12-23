@@ -919,7 +919,12 @@ def test_rank_and_y_dtype_matrix(r, y_dtype, x_dtype, add_inputs):
     y_naive = _naive_per_token_oracle(
         y_init, x, a_stacked, b_stacked, 1.25, slices, token_lora_ids, add_inputs=add_inputs
     )
-    rtol, atol = _tol_for(y_dtype)
+    rtol_x, atol_x = _tol_for(x_dtype)
+    rtol_y, atol_y = _tol_for(y_dtype)
+    # Stage 2 casts mid (fp32) to x_dtype before mid @ B.T, so when y is fp32
+    # with half-precision x/A/B, rounding is bounded by x_dtype precision.
+    rtol = max(rtol_x, rtol_y) if x_dtype != torch.float16 or y_dtype != torch.float32 else 1e-2
+    atol = max(atol_x, atol_y) if x_dtype != torch.float16 or y_dtype != torch.float32 else 1e-2
     torch.testing.assert_close(y_ref, y_naive, rtol=rtol, atol=atol)
     torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
 
