@@ -152,8 +152,9 @@ class LoRA:
     """Persistent adapter tensors; values change only through copy_."""
 
     def __init__(self, name, k, n, rank, alpha, kind, tp_rank=0, tp_size=1,
-                 dtype=torch.bfloat16, device="cpu", rslora=False):
+                 dtype=torch.bfloat16, device="cpu", rslora=False, rep_b_from=None):
         self.name, self.kind, self.r = name, kind, int(rank)
+        self.rep_b_from = rep_b_from
         # rsLoRA: alpha/sqrt(r) instead of alpha/r, so raising the rank adds
         # capacity without scaling the delta up with it (Kalajdzievski 2023).
         self.scale = float(alpha) / (float(rank) ** 0.5 if rslora else float(rank))
@@ -216,18 +217,50 @@ def attach(layer, name, rank=16, alpha=32.0, tp_rank=0):
         return layer._mtp_lora
     k, n = in_out(layer)
     kind = tp_kind(layer)
+    tp_size = int(getattr(layer, "tp_size", 1) or 1)
+    rep_b_from = None
+    if kind == "col" and tp_size > 1:
+        kv_rep = int(getattr(layer, "num_kv_head_replicas", 1) or 1)
+        if kv_rep > 1:
+            if kv_rep != tp_size:
+                raise NotImplementedError(
+                    f"LoRA on {name}: partial KV head replication "
+                    f"(num_kv_head_replicas={kv_rep}, tp_size={tp_size}) not supported")
+            out_sizes = getattr(layer, "output_sizes", None)
+            if out_sizes is not None and len(out_sizes) == 3 and sum(int(s) for s in out_sizes) == n:
+                q_size = int(out_sizes[0])
+            else:
+                nh = getattr(layer, "num_heads", None)
+                nkv = getattr(layer, "num_kv_heads", None)
+                hd = getattr(layer, "head_size", None)
+                vhd = getattr(layer, "v_head_size", hd)
+                if nh is None or nkv is None or hd is None:
+                    raise RuntimeError(
+                        f"LoRA on {name}: QKV layer has num_kv_head_replicas={kv_rep} "
+                        "without output_sizes or num_heads/num_kv_heads/head_size")
+                q_size = int(nh) * int(hd)
+                kv_size = int(nkv) * int(hd)
+                v_size = int(nkv) * int(vhd)
+                if q_size + kv_size + v_size != n:
+                    raise RuntimeError(
+                        f"LoRA on {name}: QKV partition size {n} != "
+                        f"{q_size} + {kv_size} + {v_size}")
+            rep_b_from = q_size
     w = next((p for p in layer.parameters() if p.dtype.is_floating_point
               and p.element_size() >= 2), None)
     dtype = w.dtype if w is not None else torch.bfloat16
     device = next(layer.parameters()).device
-    lora = LoRA(name, k, n, rank, alpha, kind, tp_rank,
-                int(getattr(layer, "tp_size", 1) or 1), dtype, device)
+    lora = LoRA(name, k, n, rank, alpha, kind, tp_rank, tp_size, dtype, device,
+                rep_b_from=rep_b_from)
     qm = getattr(layer, "quant_method", None)
     if qm is not None:
         layer.quant_method = _QuantProxy(qm, lora)
-    else:
+    elif isinstance(layer, torch.nn.Linear):
         base = layer.forward
         layer.forward = lambda x, *a, **kw: base(x, *a, **kw) + lora.delta(x)
+    else:
+        raise RuntimeError(
+            f"LoRA on {name}: {type(layer).__name__} has no quant_method and is not nn.Linear")
     layer._mtp_lora = lora
     return lora
 
@@ -251,6 +284,31 @@ def allreduce_grads(params_by_lora, group):
     if group.world_size == 1:
         return
     grads = [p.grad for lora, p in params_by_lora if p.grad is not None]
+    if not grads:
+        return
+    flat = group.all_reduce(torch.cat([g.reshape(-1) for g in grads]))
+    off = 0
+    for g in grads:
+        g.copy_(flat[off:off + g.numel()].view_as(g))
+        off += g.numel()
+
+
+def allreduce_lora_grads(loras, params, group):
+    """Sum all replicated adapter grads over TP, including replicated KV
+    columns of B on MQA QKVParallelLinear layers."""
+    if group.world_size == 1:
+        return
+    grads = []
+    for name, lora in loras.items():
+        rep = lora.replicated_factor()
+        if rep is not None:
+            p = params[name][0 if rep == "A" else 1]
+            if p.grad is not None:
+                grads.append(p.grad)
+        if lora.rep_b_from is not None:
+            pb = params[name][1]
+            if pb.grad is not None:
+                grads.append(pb.grad[:, lora.rep_b_from:])
     if not grads:
         return
     flat = group.all_reduce(torch.cat([g.reshape(-1) for g in grads]))
