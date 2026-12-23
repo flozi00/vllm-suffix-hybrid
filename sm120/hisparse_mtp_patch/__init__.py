@@ -775,7 +775,13 @@ def install_nostage(runtime, fn_src: str, rt_path: Path) -> None:
 # its own _SharedTopKState (the -1 rows would clobber pass 0's outputs); its
 # rows are merged into pass 0's outputs, and _swap_rows copies every pass's
 # misses. Fixed-shape tensor ops only: CUDA-graph safe.
+SPLIT_GATE_ENV = "SUFFIX_SM120_HISPARSE_SPLIT"
+SPLIT_MARKER_ATTR = "__suffix_hisparse_split_installed__"
 SPLIT_STATS = "_SUFFIX_HISPARSE_SPLIT"
+
+
+def split_gate_enabled() -> bool:
+    return os.environ.get(SPLIT_GATE_ENV, "").strip() == "1"
 SPLIT_ANCHORS = (
     ("smem_formula",
      "    required = 4 * (2 * (config.max_union_rows + 1) + 3 * num_chunks + 7) + 2 * hot_size\n"),
@@ -860,6 +866,9 @@ def install_split(runtime, auto: bool = True) -> None:
     enable_split() is called on a runtime."""
     import torch
 
+    if getattr(runtime, SPLIT_MARKER_ATTR, False):
+        return
+
     cls = runtime.HiSparseRuntime
     orig_init, orig_resolve, orig_swap = cls.__init__, cls._resolve_residency, cls._swap_rows
     stats = runtime.__dict__.setdefault(SPLIT_STATS, {"split_groups": 0, "pass_rows": 0, "passes": 1})
@@ -942,6 +951,98 @@ def install_split(runtime, auto: bool = True) -> None:
     for name, fn in wrappers:
         fn.__qualname__ = f"HiSparseRuntime.{name}"
         setattr(cls, name, fn)
+    setattr(runtime, SPLIT_MARKER_ATTR, True)
+
+
+def apply_split(runtime=None) -> bool:
+    """Standalone SM120 HiSparse residency-split patch (``SUFFIX_SM120_HISPARSE_SPLIT=1``).
+
+    True = split patch active; False = cleanly inert (gate off / not SM120).
+    Verifies all 7 ``SPLIT_ANCHORS`` via ``check_split_source(src)`` (no
+    ``SUPPORTED_VLLM`` version hardcode) and fails closed (``PatchDriftError``)
+    on anchor drift or missing union resolver.
+    """
+    if not split_gate_enabled():
+        return False
+    if not is_sm120():
+        print(
+            f"[suffix sm120-hisparse-split] present but inert: {SPLIT_GATE_ENV}=1 "
+            "but this is not an SM120 (cc 12.x) GPU.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    if runtime is None:
+        runtime = importlib.import_module(RUNTIME_MODULE)
+    if getattr(runtime, SPLIT_MARKER_ATTR, False):
+        return True
+    rt_file = getattr(runtime, "__file__", None)
+    if not rt_file or not Path(rt_file).is_file():
+        raise PatchDriftError(
+            f"{RUNTIME_MODULE} has no readable __file__ ({rt_file!r}); "
+            "refusing to install residency split without anchor verification"
+        )
+    src = Path(rt_file).read_text()
+    if not check_split_source(src):
+        raise PatchDriftError(
+            "hisparse/runtime.py has no _check_residency_shared_memory union "
+            "resolver; cannot apply standalone residency split"
+        )
+    install_split(runtime, auto=True)
+    setattr(runtime, SPLIT_MARKER_ATTR, True)
+    print(
+        f"[suffix sm120-hisparse-split] ACTIVE on SM120: residency resolution "
+        f"split into shared-memory-sized passes when needed (rev {PATCH_REVISION}).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
+
+
+def _split_hook_callback(module) -> None:
+    try:
+        applied = apply_split(module)
+    except Exception as exc:
+        raise SystemExit(
+            f"[suffix sm120-hisparse-split] enabled but installation FAILED: {exc}"
+        ) from exc
+    if not applied and is_sm120():
+        raise SystemExit(
+            "[suffix sm120-hisparse-split] hook fired but apply_split() declined "
+            "on SM120 with the gate on (armed-but-inert guard)."
+        )
+
+
+def install_split_post_import_hook() -> bool:
+    """sitecustomize entry for standalone ``SUFFIX_SM120_HISPARSE_SPLIT=1``.
+
+    Arms ``_PostImportFinder`` on ``vllm.v1.hisparse.runtime`` (applies
+    immediately if already imported). Stdlib-only at arm time.
+    """
+    if not split_gate_enabled():
+        return False
+    try:
+        from nvfp4_kv_patch import _PostImportFinder
+    except ImportError:
+        from sm120.nvfp4_kv_patch import _PostImportFinder
+
+    if any(
+        isinstance(f, _PostImportFinder) and f.target == RUNTIME_MODULE and f.armed
+        for f in sys.meta_path
+    ):
+        return True
+    mod = sys.modules.get(RUNTIME_MODULE)
+    if mod is not None:
+        _split_hook_callback(mod)
+        return True
+    sys.meta_path.insert(0, _PostImportFinder(RUNTIME_MODULE, _split_hook_callback))
+    print(
+        f"[suffix sm120-hisparse-split] armed at sys.meta_path[0]: will patch "
+        f"{RUNTIME_MODULE} on first import.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
 
 
 STC_MODULE = "vllm.v1.core.single_type_kv_cache_manager"

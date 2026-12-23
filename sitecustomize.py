@@ -271,6 +271,31 @@ if os.environ.get("SUFFIX_SM120_HISPARSE_MTP", "").strip() == "1":
         print(f"suffix sm120 hisparse-mtp: hook install failed (not SM120, "
               f"ignoring): {exc}", file=sys.stderr, flush=True)
 
+# Standalone SM120 HiSparse residency split (unlocks k >= 4 MTP on SM120
+# without the full MLA-specific HISPARSE_MTP patch; safe for MistralLarge5
+# SparseMQA). Anchor-verified against vllm.v1.hisparse.runtime; unset = inert.
+if os.environ.get("SUFFIX_SM120_HISPARSE_SPLIT", "").strip() == "1":
+    try:
+        from hisparse_mtp_patch import (
+            install_split_post_import_hook as _hs_split_hook,
+        )
+        _hs_split_hook()
+    except Exception as exc:
+        import sys
+        _sm120 = False
+        try:
+            import torch
+            _sm120 = (torch.cuda.is_available()
+                      and torch.cuda.get_device_capability()[0] == 12)
+        except Exception:
+            pass
+        if _sm120:
+            raise SystemExit(
+                f"suffix sm120 hisparse-split installation failed on SM120: {exc}"
+            ) from exc
+        print(f"suffix sm120 hisparse-split: hook install failed (not SM120, "
+              f"ignoring): {exc}", file=sys.stderr, flush=True)
+
 # sm120 NVFP4 DS-MLA patch (independent gate, nvfp4_ds_mla_patch/):
 # --kv-cache-dtype nvfp4_ds_mla on the SM120 sparse-MLA backend through our
 # cuda-oxide writer/decode kernels (GLM 5.3). Same deferred meta_path hooks
@@ -413,6 +438,41 @@ if os.environ.get("SUFFIX_ML5_MOE_MXFP4", "").strip() == "1":
             sys.meta_path.insert(0, _PostImportFinder(_moe_tgt, _ml5_moe_cb))
     except Exception as exc:
         raise SystemExit(f"suffix ml5-moe-mxfp4 hook arming failed: {exc}") from exc
+
+# 6. SM120 single-launch fused multi-slice multi-LoRA shrink+expand kernel
+if os.environ.get("SUFFIX_SM120_LORA_FUSED", "").strip() == "1":
+    try:
+        from suffix_hybrid.kernels.sm120_lora_fused import (
+            install_post_import_hook as _sm120_lora_fused_hook,
+        )
+        _sm120_lora_fused_hook()
+    except Exception as exc:
+        raise SystemExit(
+            f"[suffix sm120-lora-fused] installation failed: {exc}"
+        ) from exc
+
+# 7. SM120 fast DSA indexer metadata builder (native grouped decode + 1-launch Triton meta + dead sched-meta skip)
+if os.environ.get("SUFFIX_SM120_INDEXER_META_FAST", "").strip() == "1":
+    try:
+        from suffix_hybrid.kernels.sm120_indexer_meta_fast import (
+            install_post_import_hook as _idx_meta_fast_hook,
+        )
+        _idx_meta_fast_hook()
+    except Exception as exc:
+        import sys
+        _sm120 = False
+        try:
+            import torch
+            _sm120 = (torch.cuda.is_available()
+                      and torch.cuda.get_device_capability()[0] == 12)
+        except Exception:
+            pass
+        if _sm120:
+            raise SystemExit(
+                f"suffix sm120 indexer-meta-fast installation failed on SM120: {exc}"
+            ) from exc
+        print(f"suffix sm120 indexer-meta-fast: hook install failed (not SM120, "
+              f"ignoring): {exc}", file=sys.stderr, flush=True)
 
 # Hybrid speculator wrap AFTER every sm120 meta_path hook is armed: install_v2
 # imports the V2 model runner, which imports the sparse-MLA backends
@@ -952,7 +1012,8 @@ if (os.environ.get("SUFFIX_SM120_NVP4KV_ORACLE", "").strip() == "1"
 # replaces the split and its oracle (hisparse_mtp_patch.own_resolver) gates instead.
 # Once per pod, child process, SUFFIX_* stripped. Exit 3 = not
 # applicable (vLLM 0.30.0 / not SM120); anything else but 0 refuses to serve.
-if (os.environ.get("SUFFIX_SM120_HISPARSE_MTP", "").strip() == "1"
+if ((os.environ.get("SUFFIX_SM120_HISPARSE_MTP", "").strip() == "1"
+        or os.environ.get("SUFFIX_SM120_HISPARSE_SPLIT", "").strip() == "1")
         and not os.environ.get("SUFFIX_SM120_HISPARSE_SPLIT_ORACLE_DONE")):
     import subprocess
     import sys
