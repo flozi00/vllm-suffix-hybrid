@@ -392,7 +392,7 @@ if os.environ.get("SUFFIX_ML5_INDEXER", "").strip() == "1":
 
         def _ml5_idx_cb(_mod):
             try:
-                _ml5_idx.install()
+                _ml5_idx.install_on_module(_mod)
             except Exception as exc:
                 raise SystemExit(
                     f"[suffix ml5-indexer] installation FAILED: {exc}"
@@ -404,7 +404,7 @@ if os.environ.get("SUFFIX_ML5_INDEXER", "").strip() == "1":
             "vllm.utils.deep_gemm",
         ):
             if _tgt in sys.modules:
-                _ml5_idx.install()
+                _ml5_idx.install_on_module(sys.modules[_tgt])
             elif not any(
                 isinstance(f, _PostImportFinder) and f.target == _tgt and f.armed
                 for f in sys.meta_path
