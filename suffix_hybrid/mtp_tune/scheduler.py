@@ -172,8 +172,12 @@ class Tuner:
             self.stream.wait_stream(torch.cuda.current_stream(self.device))
         with ctx:
             if op == "train":
-                _, ms = self.trainer.micro_step(p)
-                self.trainer.adapt(ms, p["tok"].shape[0])
+                lv, ms = self.trainer.micro_step(p)
+                if lv == lv:   # only adapt timing on finite steps (NaN short-circuits fast)
+                    self.trainer.adapt(ms, p["tok"].shape[0])
+                if self.trainer.consec_nan >= 10:
+                    raise RuntimeError(
+                        f"10 consecutive non-finite training steps (skip_nan={self.trainer.skip_nan})")
             else:
                 live = {n: (lo.A, lo.B) for n, lo in self.loras.items()}
                 self.gate.feed(self.fam, p, p["tags"], live, self.trainer.serving_params(), p["d1"])
@@ -218,7 +222,8 @@ class Tuner:
                 f"gaps={s.get('gaps', 0)} evicted={s.get('evicted_windows', 0)} | "
                 f"steps={t.steps} micro={t.micro} loss={t.loss_ewma if t.loss_ewma is not None else float('nan'):.4f} "
                 f"w/micro={t.windows_per_micro} ms/w={t.ms_per_window or 0:.1f} "
-                f"max_micro_ms={self.micro_ms_max:.1f} skip_mem={self.counts['skip_mem']} | "
+                f"max_micro_ms={self.micro_ms_max:.1f} skip_mem={self.counts['skip_mem']} "
+                f"skip_nan={t.skip_nan} | "
                 f"{self._eval_str()} promotions={self.gate.promotions} | "
                 f"idle_used={eng.get('idle_used', 0):.1%} max_added_ms={eng.get('max_added_ms', 0):.1f} "
                 f"rpcs={eng.get('rpcs', 0)}")

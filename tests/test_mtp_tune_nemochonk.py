@@ -1367,4 +1367,55 @@ def test_sm120_gate_linear_fp32_weight_with_bf16_activations():
     assert rep["pred1"].shape == (b_sz, t)
 
 
+def test_trainer_nan_guard_preserves_params_and_padded_vocab_ce_finite():
+    """Regression for SM120 silicon bug: non-finite loss/grad must skip
+    opt.step() cleanly instead of poisoning AdamW params with NaN forever,
+    and padded vocab columns (-inf) must never produce NaN grads for off-rank
+    targets."""
+    from suffix_hybrid.mtp_tune.train import vocab_parallel_ce
+
+    # 1. Padded vocab (-inf tail) with off-rank targets must have finite grads.
+    base = torch.randn(6, 12, requires_grad=True)
+    padded = torch.cat([base, torch.full((6, 4), float("-inf"))], dim=-1)
+    # Target indices >= 12 simulate off-rank targets on rank 0
+    targets = torch.tensor([0, 3, 11, 12, 15, 20])
+    ce = vocab_parallel_ce(padded, targets, 0, 12, L.SingleGroup())
+    assert torch.isfinite(ce).all()
+    ce.sum().backward()
+    assert torch.isfinite(base.grad).all()
+
+    # 2. Non-finite batch hidden states skip opt.step() without poisoning params.
+    m = ToyMistralLarge5MTP(seed=141, norm_strategy="megatron", shortcut_moe=True,
+                            ffn_layer_types=["moe"], soft_cap=30.0)
+    loras = L.attach_all(m, DEFAULT_TARGETS, rank=4, alpha=8.0)
+    fam = build_functional(m)
+    trainer = Trainer(fam, loras, lr=1e-3, accum=1)
+
+    g = torch.Generator().manual_seed(88)
+    b_sz, t = 2, 10
+    good_batch = dict(
+        h=torch.randn(b_sz, t, H, generator=g) * 0.4,
+        tok=torch.randint(0, V, (b_sz, t), generator=g),
+        pos=torch.arange(t).repeat(b_sz, 1),
+        anchor=torch.ones(b_sz, t, dtype=torch.bool),
+        lens=torch.tensor([t, t - 2]),
+    )
+    lv1, _ = trainer.micro_step(good_batch)
+    assert np.isfinite(lv1) and trainer.steps == 1 and trainer.skip_nan == 0
+
+    bad_batch = dict(good_batch, h=good_batch["h"].clone())
+    bad_batch["h"][0, 0, 0] = float("nan")
+    lv_bad, _ = trainer.micro_step(bad_batch)
+    assert not np.isfinite(lv_bad)
+    assert trainer.steps == 1 and trainer.skip_nan == 1 and trainer.consec_nan == 1
+    assert np.isfinite(trainer.loss_ewma)
+    for a, b in trainer.params.values():
+        assert torch.isfinite(a).all() and torch.isfinite(b).all()
+
+    # Subsequent finite step recovers cleanly and resets consec_nan.
+    lv2, _ = trainer.micro_step(good_batch)
+    assert np.isfinite(lv2) and trainer.steps == 2 and trainer.consec_nan == 0
+
+
+
 
