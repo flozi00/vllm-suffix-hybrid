@@ -1,0 +1,5 @@
+Metadata-Version: 2.1
+Name: nemochonk-vllm
+Version: 0.1.0
+Summary: Python-only vLLM plugin for Mistral NemoChonk (Mistral Large 5) on SM12x with LoRA-enabled serving
+License: Apache-2.0
