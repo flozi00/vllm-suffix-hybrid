@@ -695,8 +695,9 @@ def vocab_parallel_ce(local, target, start, end, group):
         m = group.all_gather(m.contiguous(), dim=-1).max(-1, keepdim=True).values
     sumexp = reduce_from_tp((local - m).exp().sum(-1), group)
     idx = target - start
-    hit = (idx >= 0) & (idx < end - start)   # never a padding column
-    t = local.gather(-1, idx.clamp(0, local.shape[-1] - 1)[:, None]).squeeze(-1)
+    n_org = max(0, end - start)
+    hit = (idx >= 0) & (idx < n_org)   # never a padding column
+    t = local.gather(-1, idx.clamp(0, max(0, n_org - 1))[:, None]).squeeze(-1)
     t = reduce_from_tp(torch.where(hit, t, torch.zeros_like(t)), group)
     return sumexp.log() + m.squeeze(-1) - t
 
@@ -1240,6 +1241,8 @@ class Trainer:
         self.offload = offload   # ponytail: states stay on the adapter device;
         # host offload only pays off for large ranks (tiny at r=16), add if needed
         self.micro, self.steps, self.windows_per_micro = 0, 0, 1
+        self.skip_nan, self.consec_nan = 0, 0
+        self._nan_logged = False
         self.ms_per_window = None
         self.loss_ewma = None
 
@@ -1249,22 +1252,59 @@ class Trainer:
         return {n: (a.detach().to(self.loras[n].A.dtype), b.detach().to(self.loras[n].B.dtype))
                 for n, (a, b) in self.params.items()}
 
+    def _all_ranks_ok(self, local_ok: bool, device) -> bool:
+        if self.fam.g.world_size <= 1:
+            return local_ok
+        flag = torch.tensor([0.0 if local_ok else 1.0], device=device)
+        return float(self.fam.g.all_reduce(flag)[0]) == 0.0
+
     def micro_step(self, batch):
         t0 = time.perf_counter()
+        dev = batch["tok"].device
         with torch.inference_mode(False), torch.enable_grad():
             loss, n = depth1_loss(self.fam, batch, self.params)
+            loss_ok = self._all_ranks_ok(bool(torch.isfinite(loss).all()), dev)
+            if not loss_ok:
+                self.skip_nan += 1
+                self.consec_nan += 1
+                self.opt.zero_grad(set_to_none=True)
+                if not self._nan_logged and self.fam.g.rank_in_group == 0:
+                    self._nan_logged = True
+                    print(f"[suffix mtp-tune] non-finite loss skipped "
+                          f"(step={self.steps} micro={self.micro} lv={float(loss.detach())})",
+                          file=sys.stderr, flush=True)
+                return float("nan"), (time.perf_counter() - t0) * 1e3
             if n:
                 (loss / self.accum).backward()
         self.micro += 1
         if self.micro % self.accum == 0:
             allreduce_lora_grads(self.loras, self.params, self.fam.g)
+            bad = [
+                f"{name}.{fac}"
+                for name, (a, b) in self.params.items()
+                for fac, p in (("A", a), ("B", b))
+                if p.grad is not None and not bool(torch.isfinite(p.grad).all())
+            ]
+            grads_ok = self._all_ranks_ok(not bad, dev)
+            if not grads_ok:
+                self.skip_nan += 1
+                self.consec_nan += 1
+                if not self._nan_logged:
+                    self._nan_logged = True
+                    print(f"[suffix mtp-tune] non-finite grad skipped on rank "
+                          f"{self.fam.g.rank_in_group} (step={self.steps} bad={bad[:6]})",
+                          file=sys.stderr, flush=True)
+                self.opt.zero_grad(set_to_none=True)
+                return float("nan"), (time.perf_counter() - t0) * 1e3
             flat = [p for ab in self.params.values() for p in ab]
             torch.nn.utils.clip_grad_norm_(flat, self.clip)
             self.opt.step()
             self.opt.zero_grad(set_to_none=True)
             self.steps += 1
+            self.consec_nan = 0
         lv = float(loss.detach())
-        self.loss_ewma = lv if self.loss_ewma is None else 0.9 * self.loss_ewma + 0.1 * lv
+        if math.isfinite(lv):
+            self.loss_ewma = lv if self.loss_ewma is None else 0.9 * self.loss_ewma + 0.1 * lv
         return lv, (time.perf_counter() - t0) * 1e3
 
     def adapt(self, ms, n_windows):
