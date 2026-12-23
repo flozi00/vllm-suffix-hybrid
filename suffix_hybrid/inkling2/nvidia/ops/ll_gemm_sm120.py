@@ -13,8 +13,9 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import current_stream
 
-MAX_M = 16
+MAX_M = 32
 _MP = 16
+_QKV_MAX_M = 16
 _MAX_TILES = 4096
 
 
@@ -172,10 +173,11 @@ class _Config(NamedTuple):
 
 
 @functools.cache
-def _config(nb: int, n: int, k: int) -> _Config:
+def _config(nb: int, n: int, k: int, mp: int = _MP) -> _Config:
     """Split K into about one wave of programs when that gives at least 3
     splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K."""
+    of K. For `mp == 32` without split-K, cap `num_stages` at 2 so the
+    32x256 + 32x256 bf16 tiles stay well under SM120's 99 KiB shared memory."""
     num_sms = num_compute_units()
     bk = min(128, max(16, triton.next_power_of_2(k)))
     k_tiles = triton.cdiv(k, bk)
@@ -186,7 +188,8 @@ def _config(nb: int, n: int, k: int) -> _Config:
             split = triton.cdiv(k_tiles, tiles_per_split)
             return _Config(bn, bk, split, tiles_per_split * bk, 4, 4)
     bk = min(256, max(16, triton.next_power_of_2(k)))
-    return _Config(32, bk, 1, triton.cdiv(k, bk) * bk, 4, 3)
+    num_stages = 3 if mp <= 16 else 2
+    return _Config(32, bk, 1, triton.cdiv(k, bk) * bk, 4, num_stages)
 
 
 @functools.cache
@@ -205,13 +208,14 @@ def _ll_gemm(
     assert bias is None or (bias.shape == (n,) and bias.stride(0) == 1)
     assert out.shape == (nb, m, n) and out.stride(2) == 1
     assert max(nb * w.stride(0), nb * x.stride(0), nb * out.stride(0)) < 2**31
-    cfg = _config(nb, n, k)
+    mp = _MP if m <= _MP else 32
+    cfg = _config(nb, n, k, mp)
     n_tiles = triton.cdiv(n, cfg.bn)
     partials = counter = None
     if cfg.split > 1:
         assert nb * n_tiles <= _MAX_TILES
         partials = torch.empty(
-            (cfg.split, nb, _MP, n), dtype=torch.float32, device=x.device
+            (cfg.split, nb, mp, n), dtype=torch.float32, device=x.device
         )
         counter = _counter(current_stream().cuda_stream)
     _ll_gemm_kernel[(n_tiles, nb, cfg.split)](
@@ -234,7 +238,7 @@ def _ll_gemm(
         BK=cfg.bk,
         K_PER_SPLIT=cfg.k_per_split,
         SPLIT=cfg.split,
-        MP=_MP,
+        MP=mp,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
         launch_pdl=True,
@@ -248,7 +252,7 @@ def use_qkv_bmm(
     return (
         x_q.is_cuda
         and x_q.ndim == 2
-        and 0 < x_q.shape[0] <= MAX_M
+        and 0 < x_q.shape[0] <= _QKV_MAX_M
         and x_q.shape == x_k.shape == x_v.shape
         and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.bfloat16
         and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == w.stride(1) == 1
@@ -273,7 +277,7 @@ def qkv_bmm(
     n = w.shape[0]
     s1, s2 = k_start, v_start
     bn = 32
-    assert 0 < m <= MAX_M and w.shape == (n, k)
+    assert 0 < m <= _QKV_MAX_M and w.shape == (n, k)
     assert all(x.shape == (m, k) and x.stride(1) == 1 for x in xs)
     assert w.stride(1) == 1 and s1 > 0 and s1 + bn <= s2 <= n  # one boundary per tile
     assert max(n * w.stride(0), *(m * x.stride(0) for x in xs)) < 2**31

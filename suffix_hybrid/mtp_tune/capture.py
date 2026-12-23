@@ -38,6 +38,7 @@ token was generated (pos >= prefill_len - 1) carry loss / metrics.
 from __future__ import annotations
 
 import collections
+import functools
 import inspect
 import sys
 import zlib
@@ -287,6 +288,7 @@ def wrap_propose(inner, store, on_error=None):
         if on_error is not None:
             on_error(exc)
 
+    @functools.wraps(inner)
     def propose(*args, **kwargs):
         slot = None
         if state["on"]:

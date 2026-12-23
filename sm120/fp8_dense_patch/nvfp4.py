@@ -55,7 +55,13 @@ from types import SimpleNamespace
 
 import torch
 
-from . import NVFP4_LAYERS_ENV, PATCH_REVISION, nvfp4_layer_patterns, selected
+from . import (
+    NVFP4_LAYERS_ENV,
+    PATCH_REVISION,
+    nvfp4_layer_patterns,
+    selected,
+    unwrap_lora,
+)
 
 MARK = "[suffix nvfp4-dense]"
 ACT_ENV = "SUFFIX_NVFP4_DENSE_ACT_AMAX"
@@ -104,13 +110,29 @@ def act_bound(name, modules):
             return v, "env"
     parent, _, leaf = name.rpartition(".")
     block, _, sub = parent.rpartition(".")
-    layer, mod = modules.get(block), modules[name]
-    if layer is None:
-        return None
+    layer = modules.get(block)
+    parent_mod = modules.get(parent)
+    mod = unwrap_lora(modules[name])
     k = _k_of(mod)
-    if sub == "self_attn" and leaf in ("qkv_proj", "q_proj"):
+    if sub == "self_attn" and leaf in ("qkv_proj", "q_proj", "wqkv_gate"):
+        if layer is None:
+            return None
         b = _norm_bound(getattr(layer, "input_layernorm", None), k)
         return None if b is None else (b, "input_layernorm")
+    if sub == "mlp" and leaf == "routed_expert_down_proj":
+        norm = getattr(parent_mod, "shortcut_norm", None) if parent_mod is not None else None
+        if norm is None and layer is not None:
+            norm = getattr(layer, "shortcut_norm", None)
+        b = _norm_bound(norm, k)
+        return None if b is None else (b, "shortcut_norm")
+    if sub == "mlp" and leaf == "routed_expert_up_proj":
+        norm = getattr(parent_mod, "routed_expert_norm", None) if parent_mod is not None else None
+        if norm is None and layer is not None:
+            norm = getattr(layer, "routed_expert_norm", None)
+        b = _norm_bound(norm, k)
+        return None if b is None else (b, "routed_expert_norm")
+    if layer is None:
+        return None
     if sub == "mlp" and leaf == "gate_up_proj":
         b = _norm_bound(getattr(layer, "pre_feedforward_layernorm", None), k)
         return None if b is None else (b, "pre_feedforward_layernorm")
@@ -121,7 +143,7 @@ def act_bound(name, modules):
             return None
         return 1.01 * math.sqrt(hd), "v_norm"
     if sub == "mlp" and leaf == "down_proj":
-        gu = getattr(modules[parent], "gate_up_proj", None)
+        gu = unwrap_lora(getattr(modules[parent], "gate_up_proj", None))
         norm = getattr(layer, "pre_feedforward_layernorm", None)
         if gu is None or gu.weight.dtype != torch.bfloat16:
             return None
@@ -239,13 +261,16 @@ def convert_model(model, patterns=None) -> list:
 
         _OPS = _custom_ops
     modules = dict(model.named_modules())
-    plan, skipped = [], []
+    plan, skipped, seen = [], [], set()
     for name, mod in modules.items():  # bounds first: down_proj reads gate_up bf16
         if not selected(name, patterns):
             continue
-        if not isinstance(mod, LinearBase) or type(mod.quant_method) is not UnquantizedLinearMethod:
+        target = unwrap_lora(mod)
+        if id(target) in seen:
             continue
-        w = mod.weight
+        if not isinstance(target, LinearBase) or type(target.quant_method) is not UnquantizedLinearMethod:
+            continue
+        w = target.weight
         n, k = w.shape if w.dim() == 2 else (0, 0)
         if w.dtype != torch.bfloat16 or w.device != dev or n % 16 or k % 16 or n == 0:
             skipped.append(f"{name}{tuple(w.shape)}:{w.dtype}")
@@ -254,7 +279,8 @@ def convert_model(model, patterns=None) -> list:
         if bound is None:
             skipped.append(f"{name}:no activation bound (set {ACT_ENV})")
             continue
-        plan.append((name, mod, n, k, *bound))
+        seen.add(id(target))
+        plan.append((name, target, n, k, *bound))
     done, bf16_bytes = [], 0
     for name, mod, n, k, amax, rule in plan:
         w = mod.weight.data

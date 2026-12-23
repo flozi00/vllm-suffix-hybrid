@@ -108,20 +108,41 @@ def _patch_resolve(module) -> None:
         return path
 
     setattr(module, "resolve_flashinfer_autotune_file", resolve_flashinfer_autotune_file)
-    # kernel_warmup does `from ... import resolve_flashinfer_autotune_file`;
+    real_rank = getattr(module, "resolve_rank_flashinfer_autotune_file", None)
+    resolve_rank_wrapped = None
+    if real_rank is not None:
+        def resolve_rank_flashinfer_autotune_file(runner):
+            path = real_rank(runner)
+            try:
+                _seed_if_missing(path)
+            except Exception as exc:
+                _log(f"seed step skipped for {path}: {exc}")
+            return path
+
+        setattr(module, "resolve_rank_flashinfer_autotune_file",
+                resolve_rank_flashinfer_autotune_file)
+        resolve_rank_wrapped = resolve_rank_flashinfer_autotune_file
+    # kernel_warmup does `from ... import resolve[_rank]_flashinfer_autotune_file`;
     # if it already imported, rebind its copy too. (Order normally guarantees
     # kernel_warmup imports AFTER this patch, but cover both.)
     kw = sys.modules.get("vllm.model_executor.warmup.kernel_warmup")
     if kw is not None and hasattr(kw, "resolve_flashinfer_autotune_file"):
         setattr(kw, "resolve_flashinfer_autotune_file", resolve_flashinfer_autotune_file)
+    if (kw is not None and resolve_rank_wrapped is not None
+            and hasattr(kw, "resolve_rank_flashinfer_autotune_file")):
+        setattr(kw, "resolve_rank_flashinfer_autotune_file", resolve_rank_wrapped)
     _log(f"seed hook installed on {_TARGET_MODULE}")
 
 
 def _seed_if_missing(path: Path) -> None:
     if path.exists():
         return
-    seed = _SEEDS_DIR / f"{path.parent.name}.json.gz"
-    if not seed.is_file():
+    # Per-rank files (bbeefbde+: autotune_configs_dp0_rank0.json) check
+    # <hash>__<stem>.json.gz first, falling back to legacy <hash>.json.gz.
+    candidates = [_SEEDS_DIR / f"{path.parent.name}__{path.stem}.json.gz",
+                  _SEEDS_DIR / f"{path.parent.name}.json.gz"]
+    seed = next((c for c in candidates if c.is_file()), None)
+    if seed is None:
         return
     data = gzip.decompress(seed.read_bytes())
     # parse before writing: a corrupt seed must not poison the cache dir —
@@ -158,14 +179,16 @@ def _cache_roots() -> list[Path]:
 
 def encode_dump(path: Path) -> str:
     payload = base64.b64encode(gzip.compress(path.read_bytes(), 9)).decode()
-    return f"{_DUMP_PREFIX} {path.parent.name} {payload}"
+    key = (path.parent.name if path.name == "autotune_configs.json"
+           else f"{path.parent.name}__{path.stem}")
+    return f"{_DUMP_PREFIX} {key} {payload}"
 
 
 def _scan_once(seen: dict[Path, tuple[int, int]], repeat: bool = False) -> None:
     for root in _cache_roots():
         if not root.is_dir():
             continue
-        for cfg in root.glob("*/*/autotune_configs.json"):
+        for cfg in root.rglob("autotune_configs*.json"):
             try:
                 st = cfg.stat()
                 key = (st.st_mtime_ns, st.st_size)
