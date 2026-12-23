@@ -189,8 +189,7 @@ def _fused_indexer_decode_meta_kernel(
       * ``decode_seq_lens_out[:B * G]`` (viewed ``[B, G]``) where
         ``[b, j] = max(seq_lens[b] - G + j + 1, 0)``.
     """
-    g_i32 = decode_len.to(tl.int32)
-    g_vec = tl.full((BLOCK_B,), 0, dtype=tl.int32) + g_i32
+    g_vec = tl.zeros((BLOCK_B,), dtype=tl.int32) + decode_len
 
     for b_base in tl.range(0, num_decodes, BLOCK_B):
         b_offs = b_base + tl.arange(0, BLOCK_B)
@@ -205,7 +204,7 @@ def _fused_indexer_decode_meta_kernel(
         req_id = t_offs // decode_len
         local_j = t_offs % decode_len
         sl = tl.load(seq_lens_ptr + req_id, mask=t_mask, other=0).to(tl.int32)
-        eff = tl.maximum(sl - g_i32 + local_j.to(tl.int32) + 1, 0)
+        eff = tl.maximum(sl - decode_len + local_j.to(tl.int32) + 1, 0)
         tl.store(decode_seq_lens_out_ptr + t_offs, eff, mask=t_mask)
 
 
