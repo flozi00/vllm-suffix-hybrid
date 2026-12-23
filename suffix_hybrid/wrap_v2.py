@@ -2441,8 +2441,7 @@ def install_v2():
             # self.speculator.propose(input_batch=..., ...) with keywords, so
             # the wrapper closes over the speculator's BOUND class function
             # (self included) plus this runner/mixer/tp-group.
-            bound = type(speculator).propose.__get__(speculator,
-                                                     type(speculator))
+            bound = speculator.propose
             wrapped = _wrap_propose(self, bound, mixer, group,
                                     probabilistic=probabilistic, k=k)
             wrapped._suffix_hybrid_hook = True

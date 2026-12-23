@@ -8,7 +8,7 @@ import sys
 import torch
 from torch import nn
 
-from . import PATCH_NAME, PATCH_REVISION, layer_patterns, selected
+from . import PATCH_NAME, PATCH_REVISION, layer_patterns, selected, unwrap_lora
 
 FP8_MAX = 448.0  # float8_e4m3fn
 FP4_MAX = 6.0    # e2m1
@@ -285,24 +285,28 @@ def convert_model(model, patterns=None) -> list:
     if be == "auto":
         register_op()  # here, not inside the traced forward
     method = method_cls()()
-    done, skipped, bf16_bytes, kept_bytes = [], [], 0, 0
+    done, skipped, bf16_bytes, kept_bytes, seen = [], [], 0, 0, set()
     for name, mod in list(model.named_modules()):
         if not selected(name, patterns):
             continue
-        if isinstance(mod, LinearBase):
-            if type(mod.quant_method) is not UnquantizedLinearMethod:
+        target = unwrap_lora(mod)
+        if id(target) in seen:
+            continue
+        if isinstance(target, LinearBase):
+            if type(target.quant_method) is not UnquantizedLinearMethod:
                 continue
             kind = "linear"
-        elif type(mod) is nn.Linear:
+        elif type(target) is nn.Linear:
             kind = "nn"
         else:
             continue
-        w = mod.weight
+        w = target.weight
         n, k = w.shape if w.dim() == 2 else (0, 0)
         if w.dtype != torch.bfloat16 or w.device != dev or n % 16 or k % 16 or n == 0:
             skipped.append(f"{name}{tuple(w.shape)}:{w.dtype}")
             continue
-        bias = getattr(mod, "bias", None)
+        seen.add(id(target))
+        bias = getattr(target, "bias", None)
         bias_d = None if bias is None else bias.data
         key = (be, w.device, n, k)
         if be == "marlin_fp4":
@@ -315,32 +319,32 @@ def convert_model(model, patterns=None) -> list:
             packed = marlin_fp8_pack(q, s) if be in ("marlin", "auto") else {}
         if packed:
             for attr, t in packed.items():
-                setattr(mod, attr, None if t is None else nn.Parameter(t, requires_grad=False))
-            mod._sfx_fp8d_nk = (n, k)
+                setattr(target, attr, None if t is None else nn.Parameter(t, requires_grad=False))
+            target._sfx_fp8d_nk = (n, k)
             if key not in _SELFTESTED:
                 if be != "marlin_fp4":
-                    mod.weight_fp8_ref, mod.weight_scale_ref = q, s
-                _selftest_marlin(name, w.data, mod, bias_d, wq4 if be == "marlin_fp4" else None)
+                    target.weight_fp8_ref, target.weight_scale_ref = q, s
+                _selftest_marlin(name, w.data, target, bias_d, wq4 if be == "marlin_fp4" else None)
                 for ref_attr in ("weight_fp8_ref", "weight_scale_ref"):
-                    mod.__dict__.pop(ref_attr, None)
+                    target.__dict__.pop(ref_attr, None)
         _SELFTESTED.add(key)
         bf16_bytes += w.numel() * 2
         if be in ("cutlass", "auto"):
-            mod.weight = nn.Parameter(q, requires_grad=False)
-            mod.weight_scale = nn.Parameter(s, requires_grad=False)
+            target.weight = nn.Parameter(q, requires_grad=False)
+            target.weight_scale = nn.Parameter(s, requires_grad=False)
             kept_bytes += q.numel() + s.numel() * 4
         else:  # Marlin only: the repacked tensor IS the weight (no second copy)
-            mod.weight = mod.marlin_w
+            target.weight = target.marlin_w
         kept_bytes += sum(t.numel() * t.element_size() for t in packed.values() if t is not None)
-        mod._sfx_fp8d = be
+        target._sfx_fp8d = be
         if be == "auto":
-            mod._sfx_fp8d_max_m = max_m
-            mod._sfx_fp8d_key = f"{name}#{len(_LAYERS)}"
-            _LAYERS[mod._sfx_fp8d_key] = mod
+            target._sfx_fp8d_max_m = max_m
+            target._sfx_fp8d_key = f"{name}#{len(_LAYERS)}"
+            _LAYERS[target._sfx_fp8d_key] = target
         if kind == "linear":
-            mod.quant_method = method
+            target.quant_method = method
         else:
-            mod.__class__ = Fp8DenseNNLinear
+            target.__class__ = Fp8DenseNNLinear
         done.append((name, n, k))
     torch.cuda.empty_cache()
     shapes = sorted({(n, k) for _, n, k in done})

@@ -49,14 +49,28 @@ only sees what is still UnquantizedLinearMethod; both gates may be on.
 
 import fnmatch
 import os
+import re
 import sys
 from pathlib import Path
 
 PATCH_NAME = "fp8-dense"
-PATCH_REVISION = "2026-09-28.1"
+PATCH_REVISION = "2026-12-23.1"
 PINNED_VLLM = "0.30.0"
-# + vLLM 0.31.1 nightlies (validated on 0.31.1rc1.dev273+g2eb491e18): same anchors.
-SUPPORTED_VLLM = (PINNED_VLLM, "0.31.1")
+# + vLLM 0.31.1 nightlies (validated on 0.31.1rc1.dev273+g2eb491e18) and
+# vLLM >= 0.32 / bbeefbde nightlies (finalize_model_weights anchor).
+SUPPORTED_VLLM = (
+    PINNED_VLLM,
+    "0.31.1",
+    "0.32.",
+    "0.33.",
+    "0.34.",
+    "0.35.",
+    "0.36.",
+    "0.37.",
+    "0.38.",
+    "0.39.",
+)
+_VLLM_MM_RE = re.compile(r"^(\d+)\.(\d+)")
 GATE_ENV = "SUFFIX_FP8_DENSE"
 LAYERS_ENV = "SUFFIX_FP8_DENSE_LAYERS"
 NVFP4_GATE_ENV = "SUFFIX_NVFP4_DENSE"
@@ -72,10 +86,13 @@ FIXTURE = "model_loader_utils.py"
 DEFAULT_LAYERS = (
     "*.self_attn.fused_qkv_a_proj",
     "*.self_attn.q_b_proj",
+    "*.self_attn.wqkv_gate",
     "*.self_attn.o_proj",
     "*.indexer.wq_b",
     "*.mlp.gate_up_proj",
     "*.mlp.down_proj",
+    "*.mlp.routed_expert_down_proj",
+    "*.mlp.routed_expert_up_proj",
     "*.shared_experts.gate_up_proj",
     "*.shared_experts.down_proj",
     "*.eh_proj",
@@ -83,6 +100,9 @@ DEFAULT_LAYERS = (
 # Never converted, whatever the allowlist says.
 DENY_LAYERS = (
     "*.gate",             # MoE router (fp32 logits, noaux_tc top-k)
+    "*.gate.base_layer",  # LoRA-wrapped router safety net
+    "*w_decay_beta*",     # GDP linear-attention decay/beta logits (ll_bf16_gemm)
+    "*conv1d*",           # GDP causal conv1d weights
     "*weights_proj*",     # indexer wk_weights_proj (top-k head weights)
     "*kv_b_proj*",        # MLA absorb reads the BF16 weight post-load
     "*lm_head*",
@@ -154,8 +174,52 @@ def selected(name: str, patterns=None) -> bool:
                for p in (layer_patterns() if patterns is None else patterns))
 
 
+def _lora_base_cls():
+    """Return vLLM's BaseLayerWithLoRA class if available (without forcing import)."""
+    for mod_name in ("vllm.lora.layers", "vllm.lora.layers.base"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "BaseLayerWithLoRA"):
+            return mod.BaseLayerWithLoRA
+    try:
+        from vllm.lora.layers import BaseLayerWithLoRA
+        return BaseLayerWithLoRA
+    except ImportError:
+        return None
+
+
+def unwrap_lora(mod):
+    """Unwrap BaseLayerWithLoRA wrappers to the underlying base_layer."""
+    lora_cls = _lora_base_cls()
+    while mod is not None:
+        if lora_cls is not None and isinstance(mod, lora_cls):
+            base = getattr(mod, "base_layer", None)
+            if base is None or base is mod:
+                break
+            mod = base
+            continue
+        break
+    return mod
+
+
+def version_supported(ver: str) -> bool:
+    """Strict version gate: pinned 0.30.0, 0.31.1*, and >= 0.32 (incl. bbeefbde).
+    Refuses unvalidated 0.31.0, < 0.30, and empty/unparseable strings."""
+    if not ver:
+        return False
+    if ver.startswith(SUPPORTED_VLLM):
+        return True
+    m = _VLLM_MM_RE.match(ver)
+    if m is None:
+        return False
+    major, minor = int(m.group(1)), int(m.group(2))
+    return (major, minor) >= (0, 32)
+
+
 # ---------------------------------------------------------------------------
-# Anchor: (name, exact old text, new text, expected count in the pin).
+# Anchors: (name, exact old text, new text, expected count in the pin).
+# Supports both legacy (0.30.0 / 0.31.1) model.process_weights_after_loading()
+# and bbeefbde+ finalize_model_weights(model, target_device). Exactly ONE
+# anchor must match with count == 1; 0, >=2, or both matching is drift.
 # ---------------------------------------------------------------------------
 EDITS = [
     (
@@ -172,22 +236,41 @@ EDITS = [
     ),
 ]
 
+FINALIZE_EDITS = [
+    (
+        "convert_after_finalize_model_weights",
+        '    finalize_model_weights(model, target_device)\n',
+        '    finalize_model_weights(model, target_device)\n'
+        f'    # {HELPER_TAG}: BF16 linears -> FP8 W8A8 (after finalize_model_weights)\n'
+        '    _suffix_fp8_dense_convert(model)\n',
+        1,
+    ),
+]
+
 
 def patch_source(src: str) -> tuple[str, list[str]]:
     """Pure transform of utils.py; anchors count-verified before replacing."""
     if HELPER_TAG in src:
         raise PatchDriftError(f"{FIXTURE} already carries the {PATCH_NAME} rewrite")
-    bad = [f"{n}: expected {c}, found {src.count(old)}"
-           for n, old, _new, c in EDITS if src.count(old) != c]
-    if bad:
+    legacy_counts = [(n, c, src.count(old)) for n, old, _new, c in EDITS]
+    fin_counts = [(n, c, src.count(old)) for n, old, _new, c in FINALIZE_EDITS]
+    legacy_ok = all(found == c for _n, c, found in legacy_counts)
+    fin_ok = all(found == c for _n, c, found in fin_counts)
+    if legacy_ok and not fin_ok and all(found == 0 for _n, _c, found in fin_counts):
+        chosen = EDITS
+    elif fin_ok and not legacy_ok and all(found == 0 for _n, _c, found in legacy_counts):
+        chosen = FINALIZE_EDITS
+    else:
+        bad = [f"{n}: expected {c}, found {found}"
+               for n, c, found in legacy_counts + fin_counts]
         raise PatchDriftError(
             f"{FIXTURE} does not match the pinned anchor text (expected vLLM "
-            f"{PINNED_VLLM}): " + "; ".join(bad))
+            f"{PINNED_VLLM} or finalize_model_weights): " + "; ".join(bad))
     out = src
-    for _n, old, new, _c in EDITS:
+    for _n, old, new, _c in chosen:
         out = out.replace(old, new)
     compile(out, f"<{PATCH_NAME}:{FIXTURE}>", "exec")  # syntax gate
-    return out, [n for n, *_ in EDITS]
+    return out, [n for n, *_ in chosen]
 
 
 def _suffix_fp8_dense_convert(model) -> None:
@@ -218,7 +301,7 @@ def apply(module) -> bool:
     import vllm
 
     ver = getattr(vllm, "__version__", "")
-    if not ver.startswith(SUPPORTED_VLLM):
+    if not version_supported(ver):
         raise PatchDriftError(f"vllm {ver!r} != pinned {' / '.join(SUPPORTED_VLLM)}")
     src_path = Path(module.__file__)
     src = src_path.read_text()

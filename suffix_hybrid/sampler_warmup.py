@@ -49,11 +49,23 @@ def _say(msg: str) -> None:
 def enabled() -> bool:
     return os.environ.get(GATE, "1").strip() != "0"
 
-def _kernels():
+def _kernels(vocab_size=None):
     from vllm.platforms import current_platform
     from vllm.v1.sample.ops import topk_topp_triton as t
     # Same list/guard as vLLM's register_top_k_top_p_warmups().
     if current_platform.is_cpu():
+        return []
+    # vLLM >= bbeefbde: 2-kernel group-maxima / cooperative filter pipeline.
+    if hasattr(t, "_levels_warmup") and hasattr(t, "_filter_warmup"):
+        supported = getattr(t, "_supported_device", None)
+        if callable(supported) and not supported():
+            return []
+        if vocab_size is not None:
+            is_sup = getattr(t, "is_supported", None)
+            if callable(is_sup) and not is_sup(vocab_size):
+                return []
+        return [t._levels_warmup, t._filter_warmup]
+    if not hasattr(t, "_topk_topp"):
         return []
     ks = [t._topk_topp]
     if current_platform.is_cuda_alike():
@@ -65,9 +77,17 @@ def warm(model_runner, kernels=None) -> None:
     if model_runner.is_pooling_model or not getattr(model_runner, "is_last_pp_rank", True):
         return
     vc = model_runner.vllm_config
+    if kernels is None:
+        mc = getattr(vc, "model_config", None)
+        vocab = mc.get_vocab_size() if mc is not None and hasattr(mc, "get_vocab_size") else None
+        ks = _kernels(vocab)
+    else:
+        ks = kernels
+    if not ks:
+        return
     t0 = time.perf_counter()
     names, n = [], 0
-    for k in _kernels() if kernels is None else kernels:
+    for k in ks:
         keys = k.get_warmup_keys(vllm_config=vc)
         k.compile_many(keys)
         n += len(keys)

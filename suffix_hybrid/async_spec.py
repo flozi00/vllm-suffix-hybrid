@@ -161,15 +161,19 @@ class AsyncSuffixDrafter:
     def propose(self, input_batch, attn_metadata, slot_mappings,
                 last_hidden_states, aux_hidden_states, num_sampled,
                 num_rejected, last_sampled, next_prefill_tokens, temperature,
-                seeds, dp_sync=None, dummy_run=False,
+                seeds, dp_sync=None, dp_sync_state=None,
+                num_speculative_tokens=None, dummy_run=False,
                 skip_attn_for_dummy_run=False, mm_inputs=None,
                 is_profile=False):
         native = None
         if self.native is not None:
-            native = self.native(
-                input_batch, attn_metadata, slot_mappings, last_hidden_states,
-                aux_hidden_states, num_sampled, num_rejected, last_sampled,
-                next_prefill_tokens, temperature, seeds, dp_sync=dp_sync,
+            from suffix_hybrid.wrap_v2 import _call_original
+            native = _call_original(
+                self.native, input_batch, attn_metadata, slot_mappings,
+                last_hidden_states, aux_hidden_states, num_sampled,
+                num_rejected, last_sampled, next_prefill_tokens, temperature,
+                seeds, dp_sync=dp_sync, dp_sync_state=dp_sync_state,
+                num_speculative_tokens=num_speculative_tokens,
                 dummy_run=dummy_run,
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run,
                 mm_inputs=mm_inputs, is_profile=is_profile)
@@ -347,7 +351,7 @@ def install(runner, speculator, k, group, probabilistic):
         "SUFFIX_HYBRID_TP_MODE", "broadcast").strip() == "replay")
     native = None
     if not suffix_only:
-        native = type(speculator).propose.__get__(speculator, type(speculator))
+        native = speculator.propose
     drafter = AsyncSuffixDrafter(
         runner, speculator, proposer, k, native=native,
         group=None if replay else group, probabilistic=probabilistic,

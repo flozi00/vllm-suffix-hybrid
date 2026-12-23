@@ -330,11 +330,110 @@ if os.environ.get("SUFFIX_DSV41_FUSE", "").strip() == "1":
     from suffix_hybrid.kernels.dsv41_fuse_hook import install_post_import_hook as _dsv41_fuse_hook
     _dsv41_fuse_hook()
 
+# Mistral Large 5 (nemochonk-v8) SM120 kernel suite (all env-gated, default OFF):
+# 1. SM120 GateLinear OOT (keeps BF16 router weight + split-K Triton TC + cuBLAS fp32)
+if os.environ.get("SUFFIX_SM120_GATE_LINEAR", "").strip() == "1":
+    try:
+        from suffix_hybrid.kernels.sm120_gate_linear import install as _sm120_gate_install
+        _sm120_gate_install()
+    except Exception as exc:
+        raise SystemExit(f"suffix sm120 gate-linear installation failed: {exc}") from exc
+
+# 2. SM120 Householder-native GDP decode/MTP-verify + gdn_decode_prep unlock
+if os.environ.get("SUFFIX_ML5_GDP", "").strip() == "1":
+    try:
+        from suffix_hybrid.kernels.ml5_gdp import install as _ml5_gdp_install
+        _ml5_gdp_install()
+    except Exception as exc:
+        raise SystemExit(f"[suffix ml5-gdp] installation failed: {exc}") from exc
+
+# 3. SM120 fused Clamped-ReLU^2 + F8_128x4 MXFP8 quant for ClampedReLU2FeedForward
+if os.environ.get("SUFFIX_SM120_CLAMPED_RELU2_MXFP8", "").strip() == "1":
+    try:
+        from suffix_hybrid.kernels.ml5_clamped_relu2_mxfp8 import (
+            install as _ml5_relu2_mxfp8_install,
+        )
+        _ml5_relu2_mxfp8_install()
+    except Exception as exc:
+        raise SystemExit(
+            f"[suffix ml5-clamped-relu2-mxfp8] installation failed: {exc}"
+        ) from exc
+
+# 4. SM120 native H=4 row-grouped DSA indexer (eliminates DeepGEMM 4->32 zero pad)
+if os.environ.get("SUFFIX_ML5_INDEXER", "").strip() == "1":
+    try:
+        from nvfp4_kv_patch import _PostImportFinder
+        from suffix_hybrid.kernels import ml5_dsa_indexer as _ml5_idx
+
+        def _ml5_idx_cb(_mod):
+            try:
+                _ml5_idx.install()
+            except Exception as exc:
+                raise SystemExit(
+                    f"[suffix ml5-indexer] installation FAILED: {exc}"
+                ) from exc
+
+        for _tgt in (
+            "nemochonk_vllm.model.indexer",
+            "vllm.model_executor.layers.sparse_attn_indexer",
+            "vllm.utils.deep_gemm",
+        ):
+            if _tgt in sys.modules:
+                _ml5_idx.install()
+            elif not any(
+                isinstance(f, _PostImportFinder) and f.target == _tgt and f.armed
+                for f in sys.meta_path
+            ):
+                sys.meta_path.insert(0, _PostImportFinder(_tgt, _ml5_idx_cb))
+    except Exception as exc:
+        raise SystemExit(f"suffix ml5-indexer hook arming failed: {exc}") from exc
+
+# 5. SM120 single-layout MXFP4 non-gated Latent MoE (W4A16 GEMV + tl.dot_scaled MMA)
+if os.environ.get("SUFFIX_ML5_MOE_MXFP4", "").strip() == "1":
+    try:
+        from nvfp4_kv_patch import _PostImportFinder
+        from suffix_hybrid.kernels import ml5_moe_mxfp4 as _ml5_moe
+
+        _moe_tgt = "vllm.model_executor.layers.quantization.mxfp4"
+
+        def _ml5_moe_cb(mod):
+            try:
+                _ml5_moe.install(mxfp4_mod=mod)
+            except Exception as exc:
+                raise SystemExit(
+                    f"[suffix ml5-moe-mxfp4] installation FAILED: {exc}"
+                ) from exc
+
+        if _moe_tgt in sys.modules:
+            _ml5_moe_cb(sys.modules[_moe_tgt])
+        elif not any(
+            isinstance(f, _PostImportFinder) and f.target == _moe_tgt and f.armed
+            for f in sys.meta_path
+        ):
+            sys.meta_path.insert(0, _PostImportFinder(_moe_tgt, _ml5_moe_cb))
+    except Exception as exc:
+        raise SystemExit(f"suffix ml5-moe-mxfp4 hook arming failed: {exc}") from exc
+
 # Hybrid speculator wrap AFTER every sm120 meta_path hook is armed: install_v2
 # imports the V2 model runner, which imports the sparse-MLA backends
 # (index_group ...). Armed first, those imports run through the patch finders;
 # the other way round nvfp4_ds_mla refuses a live module graph (prod glm
 # crash 2026-09-27: "index_group imported before the hook armed").
+# Online idle-time MTP draft-head tuning (suffix_hybrid/mtp_tune/): engine
+# idle hook + V2 runner load_model hook (LoRA on the MTP dense linears,
+# capture on rank 0). Armed BEFORE SUFFIX_HYBRID_WRAP so wrap_v2's load_model
+# runs mtp_tune's load_model first, placing wrap_v2 OUTSIDE capture (capture
+# sees pure native MTP drafts before suffix splicing -> clean parity_d1, R7).
+# Optional feature: a failure is a logged refusal, never fatal.
+if os.environ.get("SUFFIX_MTP_TUNE", "").strip() == "1":
+    try:
+        from suffix_hybrid.mtp_tune import install as _mtp_tune_install
+        _mtp_tune_install()
+    except Exception as exc:  # noqa: BLE001 - optional feature
+        import sys
+        print(f"[suffix mtp-tune] install failed (tuning off): {exc!r}",
+              file=sys.stderr, flush=True)
+
 if os.environ.get("SUFFIX_HYBRID_WRAP", "").strip() == "1":
     import sys
 
@@ -359,19 +458,6 @@ if os.environ.get("SUFFIX_HYBRID_WRAP", "").strip() == "1":
         # site.py swallows Exception and continues unpatched. SystemExit is a
         # BaseException, so an incompatible enabled worker cannot silently run.
         raise SystemExit(f"suffix hybrid installation failed: {exc}") from exc
-
-# Online idle-time MTP draft-head tuning (suffix_hybrid/mtp_tune/): engine
-# idle hook + V2 runner load_model hook (LoRA on the MTP dense linears,
-# capture on rank 0). After the wrap so its propose wrapper sits outside
-# ours. Optional feature: a failure is a logged refusal, never fatal.
-if os.environ.get("SUFFIX_MTP_TUNE", "").strip() == "1":
-    try:
-        from suffix_hybrid.mtp_tune import install as _mtp_tune_install
-        _mtp_tune_install()
-    except Exception as exc:  # noqa: BLE001 - optional feature
-        import sys
-        print(f"[suffix mtp-tune] install failed (tuning off): {exc!r}",
-              file=sys.stderr, flush=True)
 
 # In-place LoRA SFT of the served model (suffix_hybrid/sft/): GPU Worker hook
 # (adapters before compile / graph capture) + suffix_sft RPC; the HTTP routes

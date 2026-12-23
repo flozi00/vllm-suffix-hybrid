@@ -179,38 +179,99 @@ def eligible(n: int, k: int, dtype: str) -> str | None:
     return None
 
 
-def exact_rows(w, top, x2):
-    """[M, R] bf16 = x2 . w[top] with fp32 products and sum. Deliberately no
-    torch.bmm: cuBLAS keeps a per-(handle, stream) workspace that
-    torch.cuda.empty_cache() frees, and a CUDA graph captured at load still
-    points at it. vLLM empties the cache after load, so at TP1 (the 262144 x
-    5376 head: its freed segment goes back to the driver) the first replay
-    faults with an illegal address (gemma-4-31b, 2026-10-23); where the block
-    is shared with live allocations the stale pointer is silently reused."""
-    return (w[top].float() * x2.float().unsqueeze(1)).sum(-1).to(w.dtype)
+def _current_model_tag() -> str | None:
+    """Return vLLM's active compilation model tag (e.g. 'backbone',
+    'eagle_head'), or None when vLLM is unavailable."""
+    try:
+        from vllm.compilation import backends
+    except Exception:
+        return None
+    getter = getattr(backends, "get_model_tag", None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            return None
+    return getattr(backends, "model_tag", None)
 
 
-def logits_nvfp4(x2, w, g_w: float, quant, gemm):
+def _model_head_dtype():
+    """Return vLLM's configured `model_config.head_dtype`, or None."""
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+        cfg = get_current_vllm_config_or_none()
+    except Exception:
+        try:
+            from vllm.config import get_current_vllm_config
+            cfg = get_current_vllm_config()
+        except Exception:
+            return None
+    mc = getattr(cfg, "model_config", None) if cfg is not None else None
+    return getattr(mc, "head_dtype", None) if mc is not None else None
+
+
+def _has_active_lora_extra_vocab(layer) -> bool:
+    """True if ``layer`` is a LoRA embedding wrapper (e.g.
+    ``VocabParallelEmbeddingWithLoRA``) or carries active extra vocab rows."""
+    if hasattr(layer, "base_layer") or "LoRA" in type(layer).__name__:
+        return True
+    if getattr(layer, "num_added_embeddings", 0) > 0:
+        return True
+    if getattr(layer, "num_added_embeddings_per_partition", 0) > 0:
+        return True
+    if getattr(layer, "added_vocab_size", 0) > 0:
+        return True
+    return False
+
+
+def exact_rows(w, top, x2, out_dtype=None):
+    """[M, R] bf16 (or ``out_dtype``) = x2 . w[top] with fp32 products and sum.
+    Deliberately no torch.bmm: cuBLAS keeps a per-(handle, stream) workspace
+    that torch.cuda.empty_cache() frees, and a CUDA graph captured at load
+    still points at it. vLLM empties the cache after load, so at TP1 (the
+    262144 x 5376 head: its freed segment goes back to the driver) the first
+    replay faults with an illegal address (gemma-4-31b, 2026-10-23); where the
+    block is shared with live allocations the stale pointer is silently reused."""
+    acc = (w[top].float() * x2.float().unsqueeze(1)).sum(-1)
+    dst = w.dtype if out_dtype is None else out_dtype
+    return acc if acc.dtype == dst else acc.to(dst)
+
+
+def logits_nvfp4(x2, w, g_w: float, quant, gemm, out_dtype=None, out_f32=None):
     """The hot path with its two device ops injected (vLLM scaled_fp4_quant,
     our GEMM; CPU twins in tests). x2 bf16 [M, K], w the bf16 head [N, K]
-    -> bf16 [M, N]: NVFP4 screen over the vocab, then the RESCORE best
-    candidates per row recomputed exactly from the bf16 rows (M*RESCORE*K*2 B,
-    ~0.6 MB/row) and scattered back, so greedy / top-k picks see stock
-    logits; only the tail keeps W4A4 noise (rel ~0.13)."""
+    -> bf16 (or fp32 when ``out_dtype=torch.float32``) [M, N]: NVFP4 screen
+    over the vocab in bf16, then the RESCORE best candidates per row recomputed
+    exactly from the bf16 rows (M*RESCORE*K*2 B, ~0.6 MB/row) and scattered
+    back, so greedy / top-k picks see stock logits; only the tail keeps W4A4
+    noise (rel ~0.13). When ``out_dtype=torch.float32``, exact top-R values
+    stay in fp32 and are scattered into ``out_f32`` after copying the screen."""
     import torch
     amax = x2.abs().amax().float().clamp_min(1e-12)
     xq, xsf = quant(x2, FP4_RANGE / amax)
-    out = gemm(xq, xsf, 1.0 / g_w)  # = acc / g_w
+    out = gemm(xq, xsf, 1.0 / g_w)  # = acc / g_w (bf16)
     out.mul_(amax / FP4_RANGE)  # * 1/g_x, on device
     top = out.topk(min(RESCORE, out.shape[-1]), dim=-1).indices  # [M, R]
-    exact = exact_rows(w, top, x2)  # [M, R] bf16
-    return out.scatter_(1, top, exact)
+    if out_dtype is None or out_dtype == out.dtype:
+        exact = exact_rows(w, top, x2)  # [M, R] bf16
+        return out.scatter_(1, top, exact)
+    if out_dtype != torch.float32:
+        raise ValueError(f"{MARKER} unsupported out_dtype={out_dtype!r} (want bf16 or float32)")
+    exact = exact_rows(w, top, x2, out_dtype=torch.float32)  # [M, R] fp32
+    dst = out_f32 if out_f32 is not None else torch.empty(
+        out.shape, dtype=torch.float32, device=out.device)
+    dst.copy_(out)
+    return dst.scatter_(1, top, exact)
 
 
-def replay(st, x2):
+def replay(st, x2, out_dtype=None):
     """Graph hot path: x2 [M, K] -> view of the static out rows [M, N]."""
+    import torch
     m = x2.shape[0]
     st["gx"][:m].copy_(x2)
+    if out_dtype == torch.float32:
+        st["graphs_f32"][m].replay()
+        return st["gout_f32"][:m]
     st["graphs"][m].replay()
     return st["gout"][:m]
 
@@ -315,7 +376,7 @@ def _device_ops(native):
     def quant(x2, g):
         return scaled_fp4_quant(x2, g, is_sf_swizzled_layout=True)
 
-    def run(st, x2, out=None, backend=None):
+    def run(st, x2, out=None, backend=None, out_dtype=None, out_f32=None):
         dev = x2.device
         backend = backend or st["backend"][x2.shape[0]]
 
@@ -333,44 +394,71 @@ def _device_ops(native):
                                   torch.cuda.current_stream(dev).cuda_stream,
                                   flags, st["counters"])
             return o
-        return logits_nvfp4(x2, st["w"], st["g_w"], quant, gemm)
+        return logits_nvfp4(x2, st["w"], st["g_w"], quant, gemm,
+                            out_dtype=out_dtype, out_f32=out_f32)
 
-    def capture(st):
+    def capture(st, out_dtype=None):
         """One CUDA graph of run() per M = 1..max_m over static gx [max_m, K]
-        / gout [max_m, N] (shared pool), then a bit-identity check graph vs
-        eager on ORACLE_MS (fatal). Load time only."""
+        / gout [max_m, N] (and gout_f32 for out_dtype=torch.float32; shared
+        pool), then a bit-identity check graph vs eager on ORACLE_MS (fatal).
+        Load time only."""
+        want_f32 = out_dtype == torch.float32
+        if out_dtype is not None and out_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(f"{MARKER} capture: unsupported out_dtype={out_dtype!r}")
         dev = st["w"].device
         max_m, cur = st["max_m"], torch.cuda.current_stream(dev)
-        gx = torch.zeros(max_m, st["k"], dtype=torch.bfloat16, device=dev)
-        gout = torch.empty(max_m, st["n"], dtype=torch.bfloat16, device=dev)
-        pool, s, graphs = torch.cuda.graph_pool_handle(), torch.cuda.Stream(dev), [None]
+        gx = st.get("gx")
+        if gx is None:
+            gx = torch.zeros(max_m, st["k"], dtype=torch.bfloat16, device=dev)
+        gout = st.get("gout")
+        if gout is None:
+            gout = torch.empty(max_m, st["n"], dtype=torch.bfloat16, device=dev)
+        gout_f32 = st.get("gout_f32")
+        if want_f32 and gout_f32 is None:
+            gout_f32 = torch.empty(max_m, st["n"], dtype=torch.float32, device=dev)
+        pool = st.get("graph_pool") or torch.cuda.graph_pool_handle()
+        s, graphs = torch.cuda.Stream(dev), [None]
         s.wait_stream(cur)
         # torch.cuda.graph() runs gc.collect() + empty_cache() per capture;
         # skip them for our 64 small captures (vLLM's capture does the same)
         with torch.cuda.stream(s), mock.patch("gc.collect", lambda *a: 0), \
                 mock.patch("torch.cuda.empty_cache", lambda: None):
             for m in range(1, max_m + 1):
-                run(st, gx[:m], gout[:m])  # warm-up (cuBLAS / topk workspaces)
+                if want_f32:
+                    run(st, gx[:m], gout[:m], out_dtype=torch.float32,
+                        out_f32=gout_f32[:m])
+                else:
+                    run(st, gx[:m], gout[:m])  # warm-up (cuBLAS / topk workspaces)
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=pool, stream=s):
-                    run(st, gx[:m], gout[:m])
+                    if want_f32:
+                        run(st, gx[:m], gout[:m], out_dtype=torch.float32,
+                            out_f32=gout_f32[:m])
+                    else:
+                        run(st, gx[:m], gout[:m])
                 graphs.append(g)
         cur.wait_stream(s)
-        st.update(gx=gx, gout=gout, graphs=graphs)
+        if want_f32:
+            st.update(gx=gx, gout=gout, gout_f32=gout_f32, graph_pool=pool,
+                      graphs_f32=graphs)
+        else:
+            st.update(gx=gx, gout=gout, graph_pool=pool, graphs=graphs)
+        tag = " [fp32]" if want_f32 else ""
         gen = torch.Generator(device=dev).manual_seed(1)
         for m in (m for m in ORACLE_MS if m <= max_m):
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
-            want = run(st, x)
-            if not torch.equal(replay(st, x), want):
-                raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL N={st['n']} K={st['k']} "
+            want = run(st, x, out_dtype=out_dtype)
+            if not torch.equal(replay(st, x, out_dtype=out_dtype), want):
+                raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL{tag} N={st['n']} K={st['k']} "
                                    f"M={m}: graph replay != eager (set {GRAPH_ENV}=0)")
         # vLLM empties the allocator cache after load: replay again afterwards so a
         # graph that depends on cache-owned memory dies here, not mid-warmup
         torch.cuda.empty_cache()
         for m in (m for m in ORACLE_MS if m <= max_m):
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
-            if not torch.equal(replay(st, x), run(st, x)):
-                raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL N={st['n']} K={st['k']} "
+            if not torch.equal(replay(st, x, out_dtype=out_dtype),
+                               run(st, x, out_dtype=out_dtype)):
+                raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL{tag} N={st['n']} K={st['k']} "
                                    f"M={m}: graph replay != eager after empty_cache")
         torch.cuda.synchronize(dev)
 
@@ -487,10 +575,17 @@ def _make_head_cls(native):
 
         def process_weights_after_loading(self, layer):
             self.inner.process_weights_after_loading(layer)
+            layer._sfx_lmhead = None
+            if _current_model_tag() == "eagle_head":
+                _log("skipping eagle_head placeholder lm_head")
+                return
+            if _has_active_lora_extra_vocab(layer):
+                _state["stock"] += 1
+                _log(f"lm_head stays bf16: active LoRA extra vocab ({type(layer).__name__})")
+                return
             w = layer.weight
             n, k = w.shape
             why = eligible(n, k, str(w.dtype)) or (None if w.is_cuda else "not on CUDA")
-            layer._sfx_lmhead = None
             if why is not None:
                 _state["stock"] += 1
                 _log(f"lm_head N={n} K={k} stays bf16: {why}")
@@ -517,20 +612,48 @@ def _make_head_cls(native):
                 capture(st)
                 _log(f"GRAPHS N={n} K={k}: M=1..{st['max_m']} captured, "
                      "bit-identical to eager")
+                if _model_head_dtype() == torch.float32:
+                    capture(st, out_dtype=torch.float32)
+                    _log(f"GRAPHS [fp32] N={n} K={k}: M=1..{st['max_m']} captured, "
+                         "bit-identical to eager")
             layer._sfx_lmhead = st
             _state["heads"] += 1
 
-        def apply(self, layer, x, bias=None):
+        def _fallback_fp32(self, layer, x, bias):
+            flat = x.reshape(-1, x.shape[-1])
+            if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and layer.weight.dtype == x.dtype:
+                out = torch.mm(flat, layer.weight.t(), out_dtype=torch.float32)
+                if bias is not None:
+                    out = out + bias.to(torch.float32)
+                return out.reshape(*x.shape[:-1], -1)
+            return torch.nn.functional.linear(
+                x.float(),
+                layer.weight.float(),
+                bias.float() if bias is not None else None,
+            )
+
+        def apply(self, layer, x, bias=None, out_dtype=None):
             st = getattr(layer, "_sfx_lmhead", None)
             rows = x.numel() // x.shape[-1] if x.numel() else 0
+            want_f32 = out_dtype == torch.float32
+            dtype_ok = out_dtype is None or out_dtype in (torch.bfloat16, torch.float32)
+            shape_ok = (st is not None and (
+                not hasattr(layer, "weight")
+                or tuple(layer.weight.shape) == (st["n"], st["k"])
+            ))
             if (st is None or bias is not None or x.dtype != torch.bfloat16
+                    or not dtype_ok or not shape_ok
+                    or _has_active_lora_extra_vocab(layer)
                     or not 1 <= rows <= st["max_m"]):
+                if want_f32:
+                    return self._fallback_fp32(layer, x, bias)
                 return self.inner.apply(layer, x, bias)
             x2 = x.reshape(rows, st["k"])
-            if "graphs" in st and not torch.cuda.is_current_stream_capturing():
-                out = replay(st, x2)
-            else:  # gate off, or inside a foreign capture (drafter graphs)
-                out = run(st, x2)
+            graph_key = "graphs_f32" if want_f32 else "graphs"
+            if graph_key in st and not torch.cuda.is_current_stream_capturing():
+                out = replay(st, x2, out_dtype=out_dtype)
+            else:  # gate off, fp32 graphs not captured, or inside a foreign capture
+                out = run(st, x2, out_dtype=out_dtype)
             if not _state["active"]:
                 _state["active"] = True
                 _log(summary())
@@ -546,6 +669,36 @@ def _make_head_cls(native):
                 _log(f"lm_head keeps {qm} (checkpoint-quantized)")
 
     return SuffixNvFp4ParallelLMHead
+
+
+def _make_logits_processor_cls():
+    import torch
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    class SuffixNvFp4LogitsProcessor(LogitsProcessor):
+        """Route ``head_dtype=float32`` decode projections through the NVFP4
+        screen + exact fp32 top-R rescore on ``ParallelLMHead``."""
+
+        def _apply_head(self, lm_head, hidden_states, embedding_bias):
+            st = getattr(lm_head, "_sfx_lmhead", None)
+            rows = (hidden_states.numel() // hidden_states.shape[-1]
+                    if hidden_states.numel() else 0)
+            if (
+                self.head_dtype == torch.float32
+                and st is not None
+                and not _has_active_lora_extra_vocab(lm_head)
+                and embedding_bias is None
+                and hidden_states.dtype == torch.bfloat16
+                and 1 <= rows <= st["max_m"]
+                and (not hasattr(lm_head, "weight")
+                     or tuple(lm_head.weight.shape) == (st["n"], st["k"]))
+            ):
+                return lm_head.quant_method.apply(
+                    lm_head, hidden_states, bias=None, out_dtype=torch.float32
+                )
+            return super()._apply_head(lm_head, hidden_states, embedding_bias)
+
+    return SuffixNvFp4LogitsProcessor
 
 
 def _first_forward_check(module, args):
@@ -591,12 +744,16 @@ def register():
     if "ParallelLMHead" in op_registry_oot:
         raise RuntimeError(f"{GATE}=1: ParallelLMHead already OOT-replaced by "
                            f"{op_registry_oot['ParallelLMHead']}")
+    if "LogitsProcessor" in op_registry_oot:
+        raise RuntimeError(f"{GATE}=1: LogitsProcessor already OOT-replaced by "
+                           f"{op_registry_oot['LogitsProcessor']}")
     PluggableLayer.register_oot(_make_head_cls(native), name="ParallelLMHead")
+    PluggableLayer.register_oot(_make_logits_processor_cls(), name="LogitsProcessor")
     _state["hook"] = torch.nn.modules.module.register_module_forward_pre_hook(
         _first_forward_check)
     _state["armed"] = True
-    _log(f"armed: ParallelLMHead OOT-registered (M<={max_m} -> NVFP4 decode GEMM, "
-         f"else stock bf16; {HELION_ENV}={hb})")
+    _log(f"armed: ParallelLMHead + LogitsProcessor OOT-registered (M<={max_m} -> "
+         f"NVFP4 decode GEMM, bf16/fp32 head_dtype, else stock; {HELION_ENV}={hb})")
     return _state
 
 
