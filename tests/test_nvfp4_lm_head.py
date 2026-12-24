@@ -151,13 +151,48 @@ def test_load_oracle_runs_for_every_m(monkeypatch):
 
 def test_max_m_env(monkeypatch):
     monkeypatch.delenv(lh.MAX_M_ENV, raising=False)
-    assert lh.max_m_env() == 64
-    monkeypatch.setenv(lh.MAX_M_ENV, "16")
-    assert lh.max_m_env() == 16
-    for bad in ("15", "65", "x"):
+    assert lh.max_m_env() == 256
+    for good in ("16", "64", "80", "128", "160", "256"):
+        monkeypatch.setenv(lh.MAX_M_ENV, good)
+        assert lh.max_m_env() == int(good)
+    for bad in ("15", "257", "x"):
         monkeypatch.setenv(lh.MAX_M_ENV, bad)
-        with pytest.raises(ValueError, match="16..64"):
+        with pytest.raises(ValueError, match="16..256"):
             lh.max_m_env()
+
+
+def test_flashinfer_tune_ms():
+    assert lh.flashinfer_tune_ms(16) == []
+    assert lh.flashinfer_tune_ms(64) == []
+    assert lh.flashinfer_tune_ms(256) == [80, 96, 128, 160, 192, 256]
+    assert lh.flashinfer_tune_ms(100) == [80, 96, 100]
+    assert lh.flashinfer_tune_ms(65) == [65]
+
+
+@pytest.mark.parametrize("m", [65, 80, 128, 160, 256])
+def test_high_m_nvfp4_screen_rescore_and_128_row_swizzle(m):
+    """M > 64 (spanning 1st and 2nd 128-row swizzle tiles) produces exact
+    swizzle gather, matches stock greedy argmax, and passes load_oracle."""
+    n, k = 512, 256
+    w, x, g_w, (quant, gemm) = _lm_problem(n=n, k=k, m=m, seed=m)
+    # Verify 128x4 activation scale swizzle round-trips cleanly across row 128
+    amax = float(x.abs().amax().float())
+    g_x = lh.FP4_RANGE / amax
+    _xq, bits, _ = ng.quantize(x.float().numpy(), g_x)
+    swz = ng.swizzle_sf(bits)
+    assert swz.size == (-(-m // 128) * 128) * (-(-(k // 16) // 4) * 4)
+    got_bits = swz[lh.sf_index(np.arange(m), k // 16)]
+    assert np.array_equal(got_bits, bits)
+
+    stock = x @ w.t()
+    got_bf16 = lh.logits_nvfp4(x, w, g_w, quant, gemm)
+    assert got_bf16.shape == (m, n) and got_bf16.dtype == torch.bfloat16
+    assert lh.greedy_ok(stock, got_bf16) and lh.fidelity(stock, got_bf16)["top1"] == 1.0
+
+    got_f32 = lh.logits_nvfp4(x, w, g_w, quant, gemm, out_dtype=torch.float32)
+    assert got_f32.shape == (m, n) and got_f32.dtype == torch.float32
+    ref_f64 = (x.double() @ w.double().T).float()
+    assert lh.greedy_ok(stock, got_f32) and lh.fidelity(ref_f64, got_f32)["top1"] == 1.0
 
 
 def test_graph_replay_path_matches_eager(monkeypatch):
@@ -226,6 +261,34 @@ def test_select_backends_forced_skips_timing_auto_times_cold(capsys):
     assert ("[suffix nvfp4-lmhead] BACKEND M=1: flashinfer 10.0 us vs ours 11.0 us "
             "-> flashinfer, M=2: flashinfer 12.0 us vs ours 12.0 us -> ours") in err
     assert "M=1..64: flashinfer 1, ours 63)" in err
+
+
+def test_select_backends_high_m_routes_above_64_to_flashinfer_only(capsys):
+    """For max_m=256: auto times ONLY M<=64 (oxide cap) and forces M=65..256
+    to flashinfer even when ours won at M=64; mode=ours with max_m>64 fails loud."""
+    def boom(ms):
+        raise AssertionError("forced backend must not time")
+
+    assert lh.select_backends(262144, 3072, 256, boom, "flashinfer") == \
+        [None] + ["flashinfer"] * 256
+    with pytest.raises(ValueError, match="M<=64"):
+        lh.select_backends(262144, 3072, 256, boom, "ours")
+
+    seen = []
+
+    def time_fn(ms):
+        seen.append(list(ms))
+        return {"ours": {m: 10.0 + m for m in ms}, "flashinfer": {m: 8.0 + 2 * m for m in ms}}
+
+    got = lh.select_backends(262144, 3072, 256, time_fn, "auto")
+    assert seen == [[1, 2, 4, 8, 16, 24, 32, 48, 64]]  # never times ours > 64
+    assert len(got) == 257 and got[0] is None
+    assert got[1] == "flashinfer" and got[2] == "ours" and got[64] == "ours"
+    for m in (65, 80, 128, 160, 192, 256):
+        assert got[m] == "flashinfer"
+    assert all(b == "flashinfer" for b in got[65:])
+    err = capsys.readouterr().err
+    assert "M=1..256: flashinfer 193, ours 63; M=65..256: flashinfer only)" in err
 
 
 def test_load_oracle_passes_on_either_backend_contract(monkeypatch):

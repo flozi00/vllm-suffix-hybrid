@@ -25,41 +25,45 @@ exact layout our GEMM reads), then a LOAD ORACLE per head: ours vs the exact
 quantized reference on sampled vocab rows (fatal) + fidelity vs the stock
 bf16 head (rel / cos / top-1 agreement, logged).
 
-Hot path (M = rows <= SUFFIX_NVFP4_LMHEAD_MAX_M, default 64 = 4 m16 tiles,
-16..64; bf16, no bias; else the stock method): dynamic
-per-call activation scale on device (g_x = 448*6/amax(x), no host sync),
-``scaled_fp4_quant`` -> ``nvfp4_gemm_q_cuda`` with alpha = 1/g_w -> ``*
-1/g_x`` in place -> top-RESCORE candidates per row recomputed EXACTLY from
-the bf16 rows and scattered back. W4A4 alone has rel ~0.13 logit noise
-(flips greedy on ~28 % of random-x rows, CPU twin); the rescore makes
+Hot path (M = rows <= SUFFIX_NVFP4_LMHEAD_MAX_M, default 256; bf16, no bias;
+else the stock method): dynamic per-call activation scale on device (g_x =
+448*6/amax(x), no host sync), ``scaled_fp4_quant`` -> NVFP4 GEMM with alpha =
+1/g_w -> ``* 1/g_x`` in place -> top-RESCORE candidates per row recomputed
+EXACTLY from the bf16 rows and scattered back. W4A4 alone has rel ~0.13 logit
+noise (flips greedy on ~28 % of random-x rows, CPU twin); the rescore makes
 greedy / top-k picks see stock logits, only the tail keeps the noise.
 CUDA-graph capturable.
 
 Host path (``SUFFIX_NVFP4_LMHEAD_GRAPH``, default ON, ``0`` = eager): the
 V2 runner calls compute_logits EAGERLY every step, and the ~15 launches
 above cost ~0.3-0.5 ms of Python/dispatch per step (gemma c=1 profile,
-2026-10-07). At load we capture one CUDA graph per M = 1..max_m over static
-x / out buffers (one shared pool, intermediates reused across M); the hot
-path is then ``x_static[:M].copy_(x)`` + ``graphs[M].replay()`` and returns
-a view of the static out rows (overwritten by the next call on the same
-head; every V2 consumer reads it before that, in stream order). Bit-identity
-graph vs eager is checked at load (fatal). Inside a foreign capture (e.g. a
-drafter graph) the eager ops are captured as before.
+2026-10-07). At load we capture one CUDA graph per M = 1..min(max_m, 64)
+over static x / out buffers (one shared pool, intermediates reused across M);
+the hot path for M <= 64 is then ``x_static[:M].copy_(x)`` +
+``graphs[M].replay()`` and returns a view of the static out rows (overwritten
+by the next call on the same head; every V2 consumer reads it before that, in
+stream order). Bit-identity graph vs eager is checked at load (fatal). For
+M = 65..max_m (or inside a foreign capture, e.g. vLLM FULL CUDA graph or a
+drafter graph) the eager ops run directly on FlashInfer CUTLASS without
+bloating boot time or static VRAM with 192 extra captures.
 
 GEMM backend per M (``SUFFIX_NVFP4_LMHEAD_BACKEND`` = auto (default) | ours
-| flashinfer): the screen GEMM runs on OUR kernel or on FlashInfer's CUTLASS
-FP4 GEMM (``flashinfer_scaled_fp4_mm_out`` backend "cutlass", what vLLM's
-ModelOpt NVFP4 linear serves). Same operands: our ``scaled_fp4_quant``
-weight layout (packed [N, K/2] + 128x4-swizzled scales, N % 32 / K % 64 ->
-no CUTLASS padding) IS FlashInfer's, so no second copy; same activation
-quant, same ``alpha = 1/g_w`` then ``* 1/g_x``, same rescore -> same output
-contract. ``auto``: FlashInfer is autotuned at the timed M points, then the
-whole hot path is timed per backend at nvfp4_linear.autoroute_ms(max_m)
-cold-L2 (nvfp4_gemm._graph_us with a 2x-L2 scratch read before every
-replay, median of AUTOROUTE_REPS); each M takes the faster backend at the
-nearest timed M >= it (ties -> ours). Line: ``BACKEND M=1: flashinfer a us
-vs ours b us -> ...``. The load oracle and the graph check run on every
-backend in use.
+| flashinfer): for M <= 64 (OXIDE_MAX_M = 4 m16 tiles), the screen GEMM runs
+on OUR kernel or on FlashInfer's CUTLASS FP4 GEMM (``flashinfer_scaled_fp4_mm_out``
+backend "cutlass", what vLLM's ModelOpt NVFP4 linear serves); for M > 64,
+FlashInfer CUTLASS is the sole NVFP4 backend (oxide/Helion cap at 64). Same
+operands: our ``scaled_fp4_quant`` weight layout (packed [N, K/2] +
+128x4-swizzled scales, N % 32 / K % 64 -> no CUTLASS padding) IS FlashInfer's,
+so no second copy; same activation quant, same ``alpha = 1/g_w`` then
+``* 1/g_x``, same rescore -> same output contract. ``auto``: FlashInfer is
+autotuned at the timed M points (<= 64) plus high-M points (80..256 up to
+max_m), then the whole hot path is timed per backend at
+nvfp4_linear.autoroute_ms(min(max_m, 64)) cold-L2 (nvfp4_gemm._graph_us with
+a 2x-L2 scratch read before every replay, median of AUTOROUTE_REPS); each
+M <= 64 takes the faster backend at the nearest timed M >= it (ties -> ours),
+and M = 65..max_m takes flashinfer. Line: ``BACKEND M=1: flashinfer a us vs
+ours b us -> ...``. The load oracle runs on every backend in use (up to 64
+for ours, up to max_m for flashinfer) and the graph check runs for M <= 64.
 
 Helion (``SUFFIX_HELION_NVFP4_GEMM`` = oxide (default) | helion | auto, the
 nvfp4_linear knob): "ours" per M runs the Helion port's prequant GEMM
@@ -93,12 +97,16 @@ from suffix_hybrid.kernels.nvfp4_gemm import (
 GATE = "SUFFIX_NVFP4_LMHEAD"
 MARKER = "[suffix nvfp4-lmhead]"
 FAMILY = "nvfp4_gemm"
-MAX_M = 64  # kernel limit (4 m16 tiles); default of MAX_M_ENV
-MAX_M_ENV = "SUFFIX_NVFP4_LMHEAD_MAX_M"  # 16 = the pre-2026-10-07 cap
+OXIDE_MAX_M = 64  # oxide / helion kernel limit (4 m16 tiles)
+GRAPH_MAX_M = 64  # per-M CUDA graph capture cap (M > 64 runs eager / in vLLM graph)
+MAX_M = 256  # default of MAX_M_ENV; M > OXIDE_MAX_M runs FlashInfer CUTLASS
+MAX_M_ENV = "SUFFIX_NVFP4_LMHEAD_MAX_M"  # 16..256 (default 256; 64 = pre-2026-12 cap)
 GRAPH_ENV = "SUFFIX_NVFP4_LMHEAD_GRAPH"  # "0" -> eager hot path
 BACKEND_ENV = "SUFFIX_NVFP4_LMHEAD_BACKEND"  # auto | ours | flashinfer
 BACKENDS = ("ours", "flashinfer")
-ORACLE_MS = (1, 4, 16, 17, 40, 64)  # every tile bucket + non-multiple-of-16 rows
+# Every oxide tile bucket + non-multiple-of-16 rows + high-M (c=16/32 MTP + 128-row swizzle)
+ORACLE_MS = (1, 4, 16, 17, 40, 64, 80, 128, 160, 256)
+FLASHINFER_TUNE_MS = (80, 96, 128, 160, 192, 256)  # high-M (> OXIDE_MAX_M) autotune points
 FP4_RANGE = 448.0 * 6.0  # e4m3 max * e2m1 max: g = FP4_RANGE / amax
 PLUMB_REL = 2e-2  # ours vs exact quantized reference (same bar as nvfp4_gemm)
 RESCORE = 64  # NVFP4 top candidates per row re-scored exactly in bf16
@@ -118,13 +126,20 @@ def gate_on() -> bool:
 
 
 def max_m_env() -> int:
-    """SUFFIX_NVFP4_LMHEAD_MAX_M (default 64): largest M on the NVFP4 head."""
+    """SUFFIX_NVFP4_LMHEAD_MAX_M (default 256): largest M on the NVFP4 head."""
     raw = os.environ.get(MAX_M_ENV, "").strip()
     if not raw:
         return MAX_M
     if not raw.isdigit() or not 16 <= int(raw) <= MAX_M:
         raise ValueError(f"{MAX_M_ENV}={raw!r}: need an integer in 16..{MAX_M}")
     return int(raw)
+
+
+def flashinfer_tune_ms(max_m: int) -> list:
+    """High-M (> OXIDE_MAX_M) points up to max_m for FlashInfer autotuning."""
+    if max_m <= OXIDE_MAX_M:
+        return []
+    return sorted({m for m in FLASHINFER_TUNE_MS if OXIDE_MAX_M < m <= max_m} | {max_m})
 
 
 def graph_on() -> bool:
@@ -140,31 +155,44 @@ def backend_env() -> str:
 
 
 def choose_backends(times: dict, max_m: int) -> list:
-    """times {backend: {M: us}} at timed M points -> [None, backend for M=1
-    .. max_m]: the faster one at the nearest timed M >= M (ties -> ours)."""
+    """times {backend: {M: us}} at timed M points (<= OXIDE_MAX_M) ->
+    [None, backend for M=1..max_m]: for M <= OXIDE_MAX_M the faster one at
+    the nearest timed M >= M (ties -> ours); for M > OXIDE_MAX_M always
+    flashinfer (oxide/helion cap at OXIDE_MAX_M=64)."""
     pts = sorted(times["ours"])
     pick = {m: min(BACKENDS, key=lambda b: times[b][m]) for m in pts}
-    return [None] + [pick[next(p for p in pts if p >= m)] for m in range(1, max_m + 1)]
+    oxide_cap = min(max_m, OXIDE_MAX_M)
+    choice = [None] + [pick[next(p for p in pts if p >= m)] for m in range(1, oxide_cap + 1)]
+    if max_m > OXIDE_MAX_M:
+        choice.extend(["flashinfer"] * (max_m - OXIDE_MAX_M))
+    return choice
 
 
 def backend_line(n: int, k: int, times: dict, choice: list) -> str:
     pts = ", ".join(f"M={m}: flashinfer {times['flashinfer'][m]:.1f} us vs ours "
                     f"{times['ours'][m]:.1f} us -> {choice[m]}" for m in sorted(times["ours"]))
     served = {b: sum(c == b for c in choice[1:]) for b in BACKENDS}
-    return (f"BACKEND {pts} (N={n} K={k}, cold L2; M=1..{len(choice) - 1}: "
-            f"flashinfer {served['flashinfer']}, ours {served['ours']})")
+    max_m = len(choice) - 1
+    tail = (f"; M={OXIDE_MAX_M + 1}..{max_m}: flashinfer only"
+            if max_m > OXIDE_MAX_M else "")
+    return (f"BACKEND {pts} (N={n} K={k}, cold L2; M=1..{max_m}: "
+            f"flashinfer {served['flashinfer']}, ours {served['ours']}{tail})")
 
 
 def select_backends(n: int, k: int, max_m: int, time_fn, mode: str | None = None) -> list:
     """[None, backend per M=1..max_m]: forced by mode / BACKEND_ENV, or
     (auto) the faster one from time_fn(ms) -> {backend: {M: us}} (cold L2;
-    the device timer, mocked on CPU)."""
+    the device timer, mocked on CPU) for M <= OXIDE_MAX_M, and flashinfer
+    for M > OXIDE_MAX_M."""
     from suffix_hybrid.kernels.nvfp4_linear import autoroute_ms
     mode = mode or backend_env()
+    if mode == "ours" and max_m > OXIDE_MAX_M:
+        raise ValueError(
+            f"{BACKEND_ENV}=ours supports M<={OXIDE_MAX_M}, got max_m={max_m}")
     if mode != "auto":
         _log(f"BACKEND N={n} K={k}: {mode} for M=1..{max_m} ({BACKEND_ENV}={mode})")
         return [None] + [mode] * max_m
-    times = time_fn(autoroute_ms(max_m))
+    times = time_fn(autoroute_ms(min(max_m, OXIDE_MAX_M)))
     choice = choose_backends(times, max_m)
     _log(backend_line(n, k, times, choice))
     return choice
@@ -357,18 +385,24 @@ def _device_ops(native):
             w, torch.tensor(g_w, dtype=torch.float32, device=w.device),
             is_sf_swizzled_layout=True)
         max_m = max_m_env()
-        # (splits, flags) per M, fixed at load (no planning in the hot path)
+        if backend_env() == "ours":
+            max_m = min(max_m, OXIDE_MAX_M)
+        oxide_max_m = min(max_m, OXIDE_MAX_M)
+        # (splits, flags) per M <= OXIDE_MAX_M, fixed at load (no planning in the hot path)
         launch = [(0, 0)] + [(pl["splits"], pl["flags"]) for pl in
-                             (plan(n, k, m, prequant=True) for m in range(1, max_m + 1))]
-        # per M: the Helion kernel (helion_kernels.nvfp4_gemm.prepare) or None = oxide
-        hxp = hx.prepare(n, k, True, max_m, hb) if hx is not None else None
+                             (plan(n, k, m, prequant=True)
+                              for m in range(1, oxide_max_m + 1))]
+        # per M <= OXIDE_MAX_M: the Helion kernel (helion_kernels.nvfp4_gemm.prepare) or None = oxide
+        hxp = hx.prepare(n, k, True, oxide_max_m, hb) if hx is not None else None
         if hxp is not None:
             _log(f"HELION {n}x{k} ({HELION_ENV}={hb}): {hx.describe(hxp)}")
+        default_backend = ([None] + ["ours"] * oxide_max_m
+                           + ["flashinfer"] * max(0, max_m - oxide_max_m))
         return dict(hx=hxp, n=n, k=k, w=w, wq=wq, wsf=wsf, g_w=g_w, max_m=max_m,
-                    splits=launch[max_m][0], launch=launch,
-                    backend=[None] + ["ours"] * max_m,  # select() sets it
+                    splits=launch[oxide_max_m][0], launch=launch,
+                    backend=default_backend,  # select() sets it
                     alpha_w=torch.full((1,), 1.0 / g_w, dtype=torch.float32, device=w.device),
-                    partial=torch.empty(max(1, partial_elems(n, k, max_m),
+                    partial=torch.empty(max(1, partial_elems(n, k, oxide_max_m),
                                             hx.partial_elems(n, [hxp]) if hxp else 0),
                                         dtype=torch.float32, device=w.device),
                     counters=torch.zeros(-(-n // 32), dtype=torch.int32, device=w.device))
@@ -381,14 +415,19 @@ def _device_ops(native):
         backend = backend or st["backend"][x2.shape[0]]
 
         def gemm(xq, xsf, alpha):
+            m = xq.shape[0]
             o = out if out is not None else torch.empty(
-                xq.shape[0], st["n"], dtype=torch.bfloat16, device=dev)
+                m, st["n"], dtype=torch.bfloat16, device=dev)
             if backend == "flashinfer":  # vLLM ModelOpt NVFP4 linear's GEMM, into o
                 return flashinfer_scaled_fp4_mm_out(
                     xq, st["wq"].t(), xsf, st["wsf"].t(), st["alpha_w"], out=o,
                     out_dtype=torch.bfloat16, use_8x4_sf_layout=False, backend="cutlass")
-            splits, flags = st["launch"][xq.shape[0]]
-            ops = hx if st.get("hx") and st["hx"][xq.shape[0]] else native  # same call
+            if m > OXIDE_MAX_M:
+                raise RuntimeError(
+                    f"{MARKER} backend={backend!r} cannot run M={m} (> {OXIDE_MAX_M}); "
+                    f"M > {OXIDE_MAX_M} requires flashinfer")
+            splits, flags = st["launch"][m]
+            ops = hx if st.get("hx") and st["hx"][m] else native  # same call
             ops.nvfp4_gemm_q_cuda(xq, xsf, st["wq"], st["wsf"], st["partial"], o,
                                   alpha, splits,
                                   torch.cuda.current_stream(dev).cuda_stream,
@@ -398,32 +437,34 @@ def _device_ops(native):
                             out_dtype=out_dtype, out_f32=out_f32)
 
     def capture(st, out_dtype=None):
-        """One CUDA graph of run() per M = 1..max_m over static gx [max_m, K]
-        / gout [max_m, N] (and gout_f32 for out_dtype=torch.float32; shared
-        pool), then a bit-identity check graph vs eager on ORACLE_MS (fatal).
-        Load time only."""
+        """One CUDA graph of run() per M = 1..min(max_m, GRAPH_MAX_M) over static
+        gx [graph_max_m, K] / gout [graph_max_m, N] (and gout_f32 for
+        out_dtype=torch.float32; shared pool), then a bit-identity check graph vs
+        eager on ORACLE_MS <= graph_max_m (fatal). M > GRAPH_MAX_M runs eager
+        (or directly inside vLLM's own CUDA graph capture) on FlashInfer without
+        extra static buffers or graph capture cost. Load time only."""
         want_f32 = out_dtype == torch.float32
         if out_dtype is not None and out_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"{MARKER} capture: unsupported out_dtype={out_dtype!r}")
         dev = st["w"].device
-        max_m, cur = st["max_m"], torch.cuda.current_stream(dev)
+        graph_max_m, cur = min(st["max_m"], GRAPH_MAX_M), torch.cuda.current_stream(dev)
         gx = st.get("gx")
         if gx is None:
-            gx = torch.zeros(max_m, st["k"], dtype=torch.bfloat16, device=dev)
+            gx = torch.zeros(graph_max_m, st["k"], dtype=torch.bfloat16, device=dev)
         gout = st.get("gout")
         if gout is None:
-            gout = torch.empty(max_m, st["n"], dtype=torch.bfloat16, device=dev)
+            gout = torch.empty(graph_max_m, st["n"], dtype=torch.bfloat16, device=dev)
         gout_f32 = st.get("gout_f32")
         if want_f32 and gout_f32 is None:
-            gout_f32 = torch.empty(max_m, st["n"], dtype=torch.float32, device=dev)
+            gout_f32 = torch.empty(graph_max_m, st["n"], dtype=torch.float32, device=dev)
         pool = st.get("graph_pool") or torch.cuda.graph_pool_handle()
         s, graphs = torch.cuda.Stream(dev), [None]
         s.wait_stream(cur)
         # torch.cuda.graph() runs gc.collect() + empty_cache() per capture;
-        # skip them for our 64 small captures (vLLM's capture does the same)
+        # skip them for our <=64 small captures (vLLM's capture does the same)
         with torch.cuda.stream(s), mock.patch("gc.collect", lambda *a: 0), \
                 mock.patch("torch.cuda.empty_cache", lambda: None):
-            for m in range(1, max_m + 1):
+            for m in range(1, graph_max_m + 1):
                 if want_f32:
                     run(st, gx[:m], gout[:m], out_dtype=torch.float32,
                         out_f32=gout_f32[:m])
@@ -445,7 +486,7 @@ def _device_ops(native):
             st.update(gx=gx, gout=gout, graph_pool=pool, graphs=graphs)
         tag = " [fp32]" if want_f32 else ""
         gen = torch.Generator(device=dev).manual_seed(1)
-        for m in (m for m in ORACLE_MS if m <= max_m):
+        for m in (m for m in ORACLE_MS if m <= graph_max_m):
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
             want = run(st, x, out_dtype=out_dtype)
             if not torch.equal(replay(st, x, out_dtype=out_dtype), want):
@@ -454,7 +495,7 @@ def _device_ops(native):
         # vLLM empties the allocator cache after load: replay again afterwards so a
         # graph that depends on cache-owned memory dies here, not mid-warmup
         torch.cuda.empty_cache()
-        for m in (m for m in ORACLE_MS if m <= max_m):
+        for m in (m for m in ORACLE_MS if m <= graph_max_m):
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
             if not torch.equal(replay(st, x, out_dtype=out_dtype),
                                run(st, x, out_dtype=out_dtype)):
@@ -464,29 +505,40 @@ def _device_ops(native):
 
     def select(st, mode=None):
         """st["backend"] per M (select_backends): FlashInfer autotuned first
-        at the timed M points (its serving tactic, baked into our graphs),
-        then cold-L2 timing of the whole hot path per backend. Load time."""
+        at the timed M points (<= 64) plus high-M points (80..256 up to max_m),
+        then cold-L2 timing of the whole hot path per backend for M <= 64
+        (M > 64 always uses FlashInfer). Load time."""
         from suffix_hybrid.kernels.nvfp4_linear import autoroute_ms
-        n, k, max_m, dev = st["n"], st["k"], st["max_m"], st["w"].device
+        n, k, dev = st["n"], st["k"], st["w"].device
         mode = mode or backend_env()
         if mode != "ours" and not has_flashinfer():
             if mode == "flashinfer":
                 raise RuntimeError(f"{BACKEND_ENV}=flashinfer but FlashInfer is not installed")
             mode = "ours"
-            _log("BACKEND: FlashInfer not installed -> ours")
+            st["max_m"] = min(st["max_m"], OXIDE_MAX_M)
+            _log(f"BACKEND: FlashInfer not installed -> ours (M<={st['max_m']})")
+        if mode == "ours" and st["max_m"] > OXIDE_MAX_M:
+            st["max_m"] = OXIDE_MAX_M
+        max_m = st["max_m"]
+        oxide_max_m = min(max_m, OXIDE_MAX_M)
         gen = torch.Generator(device=dev).manual_seed(n + k)
         if st.get("hx"):  # compile every Helion bucket (once per shape) before any capture
-            for m in hx.warm_ms(max_m):
+            for m in hx.warm_ms(oxide_max_m):
                 run(st, torch.randn(m, k, generator=gen, device=dev, dtype=torch.bfloat16),
                     backend="ours")
         xs = {m: torch.randn(m, k, generator=gen, device=dev, dtype=torch.bfloat16)
-              for m in autoroute_ms(max_m)}
+              for m in autoroute_ms(oxide_max_m)}
         if mode != "ours":
+            fi_extra = flashinfer_tune_ms(max_m)
             try:
                 from flashinfer.autotuner import autotune
                 with autotune(True):
                     for x in xs.values():
                         run(st, x, backend="flashinfer")
+                    for m in fi_extra:
+                        run(st, torch.randn(m, k, generator=gen, device=dev,
+                                            dtype=torch.bfloat16),
+                            backend="flashinfer")
                 torch.cuda.synchronize(dev)
             except ImportError:
                 pass
@@ -508,7 +560,7 @@ def _device_ops(native):
     return prepare, quant, run, capture, select
 
 
-def load_oracle(st, run, quant, stock, n_rows=256, seed=0) -> dict:
+def load_oracle(st, run, quant, stock, n_rows=256, seed=0, max_m=None) -> dict:
     """FATAL checks: (1) the NVFP4 screen vs the exact quantized reference on
     n_rows sampled vocab rows that were NOT re-scored (<= PLUMB_REL); (2)
     greedy agreement with the stock bf16 head on every row (``greedy_ok``).
@@ -517,13 +569,14 @@ def load_oracle(st, run, quant, stock, n_rows=256, seed=0) -> dict:
     import torch
     n, k = st["n"], st["k"]
     dev = st["wq"].device
+    cap = st.get("max_m", MAX_M) if max_m is None else max_m
     rows = np.linspace(0, n - 1, min(n_rows, n)).astype(np.int64)
     idx = torch.from_numpy(sf_index(rows, k // 16).reshape(-1)).to(dev)
     wsf_rows = st["wsf"].view(torch.uint8).reshape(-1)[idx].view(len(rows), -1).cpu().numpy()
     wq_rows = st["wq"][torch.from_numpy(rows).to(dev)].cpu().numpy()
     gen = torch.Generator(device=dev).manual_seed(seed)
     res = {"plumb_rel": 0.0}
-    for m in (m for m in ORACLE_MS if m <= st.get("max_m", MAX_M)):
+    for m in (m for m in ORACLE_MS if m <= cap):
         x = torch.randn(m, k, generator=gen, device=dev, dtype=torch.bfloat16)
         got = run(st, x)
         amax = float(x.abs().amax().float())
@@ -596,12 +649,14 @@ def _make_head_cls(native):
                 select(st)
                 _state["backend"][(n, k)] = st["backend"]
             st["backend"] = _state["backend"][(n, k)]
+            st["max_m"] = len(st["backend"]) - 1
             for b in sorted(set(st["backend"][1:])):
                 key = (n, k, st["g_w"], b)
                 if key in _state["oracle"]:
                     continue
+                b_max_m = min(st["max_m"], OXIDE_MAX_M) if b == "ours" else st["max_m"]
                 r = load_oracle(st, lambda s, x, b=b: run(s, x, backend=b), quant,
-                                lambda x: self.inner.apply(layer, x))
+                                lambda x: self.inner.apply(layer, x), max_m=b_max_m)
                 torch.cuda.synchronize(w.device)
                 _state["oracle"][key] = r
                 fid = " ".join(f"M={m[1:]}:rel={v['rel']:.3f},cos={v['cos']:.5f},"
@@ -610,12 +665,15 @@ def _make_head_cls(native):
                      f"rel_vs_exact={r['plumb_rel']:.2e}; vs bf16 (random x) {fid}")
             if graph_on():
                 capture(st)
-                _log(f"GRAPHS N={n} K={k}: M=1..{st['max_m']} captured, "
-                     "bit-identical to eager")
+                gm = len(st["graphs"]) - 1
+                extra = (f" (M={gm + 1}..{st['max_m']} eager/in-graph flashinfer)"
+                         if st["max_m"] > gm else "")
+                _log(f"GRAPHS N={n} K={k}: M=1..{gm} captured, "
+                     f"bit-identical to eager{extra}")
                 if _model_head_dtype() == torch.float32:
                     capture(st, out_dtype=torch.float32)
-                    _log(f"GRAPHS [fp32] N={n} K={k}: M=1..{st['max_m']} captured, "
-                         "bit-identical to eager")
+                    _log(f"GRAPHS [fp32] N={n} K={k}: M=1..{gm} captured, "
+                         f"bit-identical to eager{extra}")
             layer._sfx_lmhead = st
             _state["heads"] += 1
 
@@ -650,9 +708,10 @@ def _make_head_cls(native):
                 return self.inner.apply(layer, x, bias)
             x2 = x.reshape(rows, st["k"])
             graph_key = "graphs_f32" if want_f32 else "graphs"
-            if graph_key in st and not torch.cuda.is_current_stream_capturing():
+            if (graph_key in st and rows < len(st[graph_key])
+                    and not torch.cuda.is_current_stream_capturing()):
                 out = replay(st, x2, out_dtype=out_dtype)
-            else:  # gate off, fp32 graphs not captured, or inside a foreign capture
+            else:  # gate off, M > GRAPH_MAX_M, fp32 graphs not captured, or inside a foreign capture
                 out = run(st, x2, out_dtype=out_dtype)
             if not _state["active"]:
                 _state["active"] = True
@@ -730,7 +789,14 @@ def register():
 
     native = oxide_kernels.native()
     max_m = max_m_env()  # malformed env: fail at startup
-    backend_env()
+    mode = backend_env()
+    if mode == "ours":
+        raw_max_m = os.environ.get(MAX_M_ENV, "").strip()
+        if raw_max_m and max_m > OXIDE_MAX_M:
+            raise ValueError(
+                f"{BACKEND_ENV}=ours supports M<={OXIDE_MAX_M}, "
+                f"cannot combine with {MAX_M_ENV}={max_m}")
+        max_m = min(max_m, OXIDE_MAX_M)
     from suffix_hybrid.helion_kernels import backend as helion_backend
     from suffix_hybrid.kernels.nvfp4_linear import HELION_ENV
     hb = helion_backend(HELION_ENV)
@@ -752,8 +818,11 @@ def register():
     _state["hook"] = torch.nn.modules.module.register_module_forward_pre_hook(
         _first_forward_check)
     _state["armed"] = True
+    graph_max_m = min(max_m, GRAPH_MAX_M)
+    graph_note = (f", graphs M<={graph_max_m}, eager/in-graph flashinfer "
+                  f"M={graph_max_m + 1}..{max_m}" if max_m > graph_max_m else "")
     _log(f"armed: ParallelLMHead + LogitsProcessor OOT-registered (M<={max_m} -> "
-         f"NVFP4 decode GEMM, bf16/fp32 head_dtype, else stock; {HELION_ENV}={hb})")
+         f"NVFP4 decode GEMM{graph_note}, bf16/fp32 head_dtype, else stock; {HELION_ENV}={hb})")
     return _state
 
 
@@ -789,12 +858,15 @@ def main(argv=None) -> int:
             st = prepare(w)
             select(st)  # logs the cold-L2 BACKEND line (auto)
             for b in BACKENDS if mode in ("oracle", "both") else ():  # both, chosen or not
+                b_max_m = min(st["max_m"], OXIDE_MAX_M) if b == "ours" else st["max_m"]
                 r = load_oracle(st, lambda s, x, b=b: run(s, x, backend=b), quant,
-                                lambda x: x @ w.t())
+                                lambda x: x @ w.t(), max_m=b_max_m)
                 _log(f"ORACLE [{b}] {name} N={n} K={k}: rel_vs_exact={r['plumb_rel']:.2e} "
                      + " ".join(f"{m}={v}" for m, v in r.items() if m != "plumb_rel"))
             if mode in ("bench", "both"):
-                for m in (1, 4, 16, st["max_m"]):
+                bench_ms = sorted({m for m in (1, 4, 16, 64, 80, 128, 160, 256)
+                                   if m <= st["max_m"]} | {st["max_m"]})
+                for m in bench_ms:
                     x = torch.randn(m, k, device=dev, dtype=torch.bfloat16)
                     t = [_graph_us(lambda: x @ w.t(), dev), _graph_us(lambda: run(st, x), dev)]
                     roof = [n * k * 2 / 1.79e6, n * k * 0.5625 / 1.79e6]

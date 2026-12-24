@@ -1,34 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 2-stage zero-FillFunctor, zero-atomic multi-slice multi-LoRA kernel.
+"""SM120 2-stage zero-FillFunctor, zero-atomic, lock-free SPLIT_K multi-slice multi-LoRA kernel.
 
 Eliminates the three measured bottlenecks of stock Punica LoRA on SM120
-(RTX PRO 6000 / RTX 5090, ~3.97 ms/step total at ``lora_max_loras=8``):
+(RTX PRO 6000 / RTX 5090, 188 SMs, 99 KB SMEM):
   1. ``FillFunctor<float>`` (``torch.zeros((num_slices, M, R), fp32)``):
-     eliminated completely by allocating uninitialized ``torch.empty(...)``;
-     Stage 1 overwrites every valid ``(slice, m, r)`` entry deterministically.
+     eliminated completely by allocating uninitialized
+     ``torch.empty((SPLIT_K, num_slices, M, R), fp32)``; Stage 1 overwrites
+     every valid ``(sk, slice, m, r)`` entry deterministically (including
+     ``0.0`` for inactive ``lora_id < 0`` rows and empty tail splits).
   2. ``_lora_shrink_kernel`` ``SPLIT_K`` atomic contention + ``max_loras`` grid
-     bloat: replaced by ``_sm120_lora_shrink_kernel`` on grid
-     ``(cdiv(M, BLOCK_M), num_slices)`` with zero ``SPLIT_K``, zero
-     ``atomic_add``, and zero ``max_loras`` grid axis.
+     bloat + SM underutilization: replaced by ``_sm120_lora_shrink_kernel`` on
+     3D grid ``(cdiv(M, BLOCK_M), num_slices, SPLIT_K)`` with deterministic
+     lock-free ``SPLIT_K in (1, 4, 8, 16)`` (saturating SM120 at ~128–256+
+     CTAs), ``BLOCK_K=64`` (exact ``3072 / 16 = 192 = 3 * 64`` alignment,
+     low SMEM/register footprint), zero ``atomic_add``, and zero ``max_loras``
+     grid axis.
   3. ``_lora_expand_kernel`` ``max_loras`` grid bloat: replaced by
      ``_sm120_lora_expand_kernel`` on grid
-     ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))`` with
-     immediate early-exit on excess N-CTAs and all-inactive (base-model) tiles.
+     ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))`` that fuses
+     the L2-resident ``SPLIT_K`` fp32 reduction + ``scale`` multiply in
+     registers before the Tensor-Core expand, with immediate early-exit on
+     excess N-CTAs and all-inactive (base-model) tiles.
 
 Both stages read the per-token LoRA ID tensor (``token_lora_indices``) directly
 with zero GPU->CPU ``.item()`` syncs, full CUDA-graph capturability, and three
 per-tile execution paths:
   * **Fast path 1 (all rows inactive / ``max_id < 0``):** Stage 1 skips the
-    K-loop and writes ``0.0`` to ``mid``; Stage 2 returns immediately when
-    ``add_inputs=True`` (zero ``mid``/``B``/``y`` memory traffic) or writes
+    K-loop and writes ``0.0`` to ``partial``; Stage 2 returns immediately when
+    ``add_inputs=True`` (zero ``partial``/``B``/``y`` memory traffic) or writes
     ``0`` to ``y`` when ``add_inputs=False``.
   * **Fast path 2 (uniform active LoRA / ``min_id == max_id >= 0``):** loads
     ``A[min_id]`` / ``B[min_id]`` ONCE and executes SM120 Tensor-Core ``tl.dot``
     for the entire tile (~95%+ of decode & ES steps).
   * **Mixed-LoRA path (``min_id != max_id``):** iterates over unique active
     LoRA IDs in the tile via a vectorized ``while`` loop — exactly ONE
-    Tensor-Core ``tl.dot`` per distinct active LoRA in the tile, zero atomics,
-    zero host syncs, zero ``max_loras`` grid bloat.
+    Tensor-Core ``tl.dot`` per distinct active LoRA in the tile (walking only
+    ``K / SPLIT_K`` per CTA in Stage 1), zero atomics, zero host syncs, zero
+    ``max_loras`` grid bloat.
 
 Supports ``x`` / ``A`` / ``B`` in ``bf16`` or ``fp16``, and ``y`` in ``x.dtype``
 or ``torch.float32``, across ``num_slices in {1, 2, 3, 4}``.
@@ -37,10 +45,10 @@ Env gates (default OFF):
   * ``SUFFIX_SM120_LORA_FUSED=1`` — arm the ``PunicaWrapperGPU.add_lora_linear``
     hook (inert with a single log line on non-SM120; fail-closed loud on anchor
     drift).
-  * ``SUFFIX_SM120_LORA_MAX_M`` (default ``64``) — largest token count ``M``
-    routed to the 2-stage kernel; ``M > max_m`` delegates to the original
-    ``add_lora_linear`` inside the Dynamo-opaque custom op
-    ``torch.ops.vllm.suffix_sm120_lora_fused``.
+  * ``SUFFIX_SM120_LORA_MAX_M`` / ``SUFFIX_SM120_LORA_FUSED_MAX_M``
+    (default ``256``) — largest token count ``M`` routed to the 2-stage kernel;
+    ``M > max_m`` delegates to the original ``add_lora_linear`` inside the
+    Dynamo-opaque custom op ``torch.ops.vllm.suffix_sm120_lora_fused``.
   * ``SUFFIX_SM120_LORA_MAX_R`` (default ``32``) — largest LoRA rank ``R``
     handled by the 2-stage kernel; higher ranks delegate cleanly.
 """
@@ -74,6 +82,7 @@ except ImportError:
 
 GATE_ENV = "SUFFIX_SM120_LORA_FUSED"
 MAX_M_ENV = "SUFFIX_SM120_LORA_MAX_M"
+MAX_M_ALIAS_ENV = "SUFFIX_SM120_LORA_FUSED_MAX_M"
 MAX_R_ENV = "SUFFIX_SM120_LORA_MAX_R"
 
 TAG = "[suffix sm120-lora-fused]"
@@ -81,14 +90,16 @@ TARGET_MODULE = "vllm.lora.punica_wrapper.punica_gpu"
 TARGET_CLASS = "PunicaWrapperGPU"
 OP_NAME = "suffix_sm120_lora_fused"
 
-DEFAULT_MAX_M = 64
+DEFAULT_MAX_M = 256
 DEFAULT_MAX_R = 32
 HARD_MAX_M = 1024
 HARD_MAX_R = 64
 
 BLOCK_M = 16
 BLOCK_N = 128
-BLOCK_K = 128
+BLOCK_K = 64
+SUPPORTED_SPLIT_K = (1, 4, 8, 16)
+TARGET_SHRINK_CTAS = 256
 SUPPORTED_SLICES = (1, 2, 3, 4)
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 SUPPORTED_Y_EXTRA_DTYPES = (torch.float32,)
@@ -157,8 +168,13 @@ def _parse_pos_int_env(name: str, default: int, hard_max: int) -> int:
 
 
 def max_m_env() -> int:
-    """``SUFFIX_SM120_LORA_MAX_M`` (default 64): max M routed to 2-stage kernel."""
-    return _parse_pos_int_env(MAX_M_ENV, DEFAULT_MAX_M, HARD_MAX_M)
+    """``SUFFIX_SM120_LORA_MAX_M`` / ``SUFFIX_SM120_LORA_FUSED_MAX_M``
+    (default 256): max M routed to 2-stage kernel."""
+    if os.environ.get(MAX_M_ENV, "").strip():
+        return _parse_pos_int_env(MAX_M_ENV, DEFAULT_MAX_M, HARD_MAX_M)
+    if os.environ.get(MAX_M_ALIAS_ENV, "").strip():
+        return _parse_pos_int_env(MAX_M_ALIAS_ENV, DEFAULT_MAX_M, HARD_MAX_M)
+    return DEFAULT_MAX_M
 
 
 def max_r_env() -> int:
@@ -183,14 +199,91 @@ def compute_block_r(max_rank: int) -> int:
     return max(16, next_pow2(max_rank))
 
 
+def compute_split_k(
+    m: int,
+    k: int,
+    num_slices: int,
+    *,
+    block_m: int = BLOCK_M,
+    block_k: int = BLOCK_K,
+) -> int:
+    """Choose deterministic ``SPLIT_K`` in ``(1, 4, 8, 16)`` to saturate SM120.
+
+    Targets ~128–256+ total Stage 1 CTAs across the 188 SMs of RTX PRO 6000
+    Blackwell while keeping each split aligned to ``BLOCK_K`` with useful work:
+      * ``K < 512``: ``SPLIT_K = 1``
+      * ``512 <= K < 1024``: up to ``SPLIT_K = 4``
+      * ``1024 <= K < 2048``: up to ``SPLIT_K = 16`` (small grids) or ``8``
+      * ``K >= 2048``: up to ``SPLIT_K = 16`` (e.g. ``K=3072, M<=64, 4 slices`` ->
+        ``16 * 16 = 256`` CTAs, 3 K-tiles/CTA; ``M=160, 4 slices`` -> ``SPLIT_K=8``,
+        320 CTAs, 6 K-tiles/CTA; ``M=256, 4 slices`` -> ``SPLIT_K=4``, 256 CTAs).
+    """
+    if m < 1 or k < 1 or num_slices < 1 or block_m < 1 or block_k < 1:
+        raise ValueError(
+            f"{TAG} m, k, num_slices, block_m, block_k must be >= 1, "
+            f"got m={m}, k={k}, num_slices={num_slices}, block_m={block_m}, block_k={block_k}"
+        )
+    if k < 512:
+        return 1
+    base_ctas = cdiv(m, block_m) * num_slices
+    if base_ctas >= TARGET_SHRINK_CTAS:
+        return 1
+
+    if k < 1024:
+        max_sk = 4
+    elif k < 2048:
+        max_sk = 16 if base_ctas <= 8 else 8
+    else:
+        max_sk = 16
+
+    for sk in (4, 8, 16):
+        if sk > max_sk:
+            break
+        if base_ctas * sk >= TARGET_SHRINK_CTAS:
+            return sk
+    return max_sk
+
+
+def compute_k_per_split(
+    k: int,
+    split_k: int,
+    *,
+    block_k: int = BLOCK_K,
+) -> int:
+    """Compute ``BLOCK_K``-aligned K span per split CTA covering ``[0, K)``."""
+    if k < 1 or split_k < 1 or block_k < 1:
+        raise ValueError(
+            f"{TAG} k, split_k, block_k must be >= 1, got k={k}, split_k={split_k}, block_k={block_k}"
+        )
+    if split_k == 1:
+        return k
+    k_tiles = cdiv(k, block_k)
+    return cdiv(k_tiles, split_k) * block_k
+
+
 def compute_shrink_grid(
     m: int,
     num_slices: int,
     *,
+    k: int | None = None,
+    split_k: int | None = None,
     block_m: int = BLOCK_M,
-) -> tuple[int, int]:
-    """Static CUDA-graph-safe Stage 1 grid ``(cdiv(M, BLOCK_M), num_slices)``."""
-    return (cdiv(m, block_m), num_slices)
+    block_k: int = BLOCK_K,
+) -> tuple[int, int, int]:
+    """Static CUDA-graph-safe 3D Stage 1 grid ``(cdiv(M, BLOCK_M), num_slices, SPLIT_K)``."""
+    if split_k is None:
+        sk = (
+            compute_split_k(m, k, num_slices, block_m=block_m, block_k=block_k)
+            if k is not None
+            else 1
+        )
+    else:
+        if split_k not in SUPPORTED_SPLIT_K:
+            raise ValueError(
+                f"{TAG} split_k={split_k} not in supported {SUPPORTED_SPLIT_K}"
+            )
+        sk = split_k
+    return (cdiv(m, block_m), num_slices, sk)
 
 
 def compute_expand_grid(
@@ -220,15 +313,16 @@ def _is_sm120() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: Zero-FillFunctor, zero-atomic SM120 shrink kernel (1..4 slices)
+# Stage 1: Zero-FillFunctor, zero-atomic, lock-free SPLIT_K SM120 shrink (1..4 slices)
 # ---------------------------------------------------------------------------
 @_triton_jit
 def _sm120_lora_shrink_kernel(
     x_ptr,
     x_sm,
-    mid_ptr,
-    mid_ss,
-    mid_sm,
+    partial_ptr,
+    partial_sk,
+    partial_ss,
+    partial_sm,
     a0_ptr,
     a0_s0,
     a0_sr,
@@ -247,16 +341,22 @@ def _sm120_lora_shrink_kernel(
     K,
     R,
     num_loras,
-    scale,
+    k_per_split,
     NUM_SLICES: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Stage 1 multi-slice LoRA shrink: ``mid[s, m, r] = (x[m] @ A[s, lid, 0].T) * scale``.
+    """Stage 1 multi-slice lock-free SPLIT_K LoRA shrink.
 
-    Grid: ``(cdiv(M, BLOCK_M), num_slices)``.
-    NO ``SPLIT_K``, NO ``atomic_add``, NO ``max_loras`` grid axis, NO ``torch.zeros``.
+    Computes ``partial[sk, s, m, r] = sum_{k in [k_start, k_end)} x[m, k] @ A[s, lid, 0, r, k]``
+    in ``fp32`` and deterministically writes ``0.0`` for inactive rows
+    (``lid < 0``) and any empty tail splits (``k_start >= K``). The ``SPLIT_K``
+    reduction and ``scale`` multiply are fused into Stage 2.
+
+    Grid: ``(cdiv(M, BLOCK_M), num_slices, SPLIT_K)``.
+    NO ``atomic_add``, NO ``max_loras`` grid axis, NO ``torch.zeros``.
     """
     pid_m = tl.program_id(0)
     pid_s = tl.program_id(1)
@@ -313,6 +413,40 @@ def _sm120_lora_shrink_kernel(
     r_mask = r_offs < R
     r_offs_64 = r_offs.to(tl.int64)
 
+    if SPLIT_K == 1:
+        partial_ptrs = (
+            partial_ptr
+            + pid_s.to(tl.int64) * partial_ss
+            + offs_m_64[:, None] * partial_sm
+            + r_offs_64[None, :]
+        )
+        k_start = 0
+        k_end = K
+    else:
+        pid_k = tl.program_id(2)
+        partial_ptrs = (
+            partial_ptr
+            + pid_k.to(tl.int64) * partial_sk
+            + pid_s.to(tl.int64) * partial_ss
+            + offs_m_64[:, None] * partial_sm
+            + r_offs_64[None, :]
+        )
+        k_start = pid_k * k_per_split
+        k_end = tl.minimum(k_start + k_per_split, K)
+
+    partial_mask = m_mask[:, None] & r_mask[None, :]
+
+    # Non-multiple K tail splits with k_start >= K write deterministic 0.0
+    # so the uninitialized torch.empty partial buffer never holds garbage.
+    if SPLIT_K > 1:
+        if k_start >= K:
+            tl.store(
+                partial_ptrs,
+                tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32),
+                mask=partial_mask,
+            )
+            return
+
     raw_ids_64 = tl.load(
         token_lora_ptr + offs_m_64 * token_lora_s0,
         mask=m_mask,
@@ -325,28 +459,22 @@ def _sm120_lora_shrink_kernel(
     min_id = tl.min(tl.where(m_mask, lora_ids, 2147483647), axis=0)
     max_id = tl.max(tl.where(m_mask, lora_ids, -2147483647), axis=0)
 
-    mid_ptrs = (
-        mid_ptr
-        + pid_s.to(tl.int64) * mid_ss
-        + offs_m_64[:, None] * mid_sm
-        + r_offs_64[None, :]
-    )
-    mid_mask = m_mask[:, None] & r_mask[None, :]
+    k_len = k_end - k_start
 
     # Fast path 1: all valid rows inactive / base model -> skip K-loop completely.
     if max_id < 0:
         tl.store(
-            mid_ptrs,
+            partial_ptrs,
             tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32),
-            mask=mid_mask,
+            mask=partial_mask,
         )
     elif (min_id == max_id) & (min_id >= 0):
         # Fast path 2: uniform active LoRA across all valid rows in the tile.
         acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
         a_base = a_ptr + min_id.to(tl.int64) * a_s0
-        for k_base in range(0, K, BLOCK_K):
-            k_offs = k_base + tl.arange(0, BLOCK_K)
-            k_mask = k_offs < K
+        for k_rel in range(0, k_len, BLOCK_K):
+            k_offs = k_start + k_rel + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < k_end
             k_offs_64 = k_offs.to(tl.int64)
 
             x_ptrs = x_ptr + offs_m_64[:, None] * x_sm + k_offs_64[None, :]
@@ -368,9 +496,10 @@ def _sm120_lora_shrink_kernel(
                 out_dtype=tl.float32,
                 allow_tf32=False,
             )
-        tl.store(mid_ptrs, acc * scale, mask=mid_mask)
+        tl.store(partial_ptrs, acc, mask=partial_mask)
     else:
         # Mixed-LoRA path: 1 Tensor-Core K-reduction per unique active LoRA in tile.
+        # Each CTA walks only k_len = K / SPLIT_K (e.g. 3 K-tiles at K=3072, SPLIT_K=16).
         acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
         rem = m_mask & (lora_ids >= 0)
         while tl.max(rem.to(tl.int32), axis=0) > 0:
@@ -379,9 +508,9 @@ def _sm120_lora_shrink_kernel(
             a_base = a_ptr + cur_id.to(tl.int64) * a_s0
 
             dot_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
-            for k_base in range(0, K, BLOCK_K):
-                k_offs = k_base + tl.arange(0, BLOCK_K)
-                k_mask = k_offs < K
+            for k_rel in range(0, k_len, BLOCK_K):
+                k_offs = k_start + k_rel + tl.arange(0, BLOCK_K)
+                k_mask = k_offs < k_end
                 k_offs_64 = k_offs.to(tl.int64)
 
                 x_ptrs = x_ptr + offs_m_64[:, None] * x_sm + k_offs_64[None, :]
@@ -405,17 +534,18 @@ def _sm120_lora_shrink_kernel(
                 )
             acc = tl.where(row_match[:, None], dot_acc, acc)
             rem = rem & (lora_ids != cur_id)
-        tl.store(mid_ptrs, acc * scale, mask=mid_mask)
+        tl.store(partial_ptrs, acc, mask=partial_mask)
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Zero-atomic SM120 expand kernel (1..4 slices, bf16/fp16/fp32 y)
+# Stage 2: Zero-atomic SM120 expand + fused SPLIT_K reduction (1..4 slices)
 # ---------------------------------------------------------------------------
 @_triton_jit
 def _sm120_lora_expand_kernel(
-    mid_ptr,
-    mid_ss,
-    mid_sm,
+    partial_ptr,
+    partial_sk,
+    partial_ss,
+    partial_sm,
     y_ptr,
     y_sm,
     b0_ptr,
@@ -443,13 +573,19 @@ def _sm120_lora_expand_kernel(
     M,
     R,
     num_loras,
+    scale,
     NUM_SLICES: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_R: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
 ):
-    """Stage 2 multi-slice LoRA expand: ``y[m, off_s + n] (+)= mid[s, m] @ B[s, lid, 0].T``.
+    """Stage 2 multi-slice LoRA expand with fused ``SPLIT_K`` reduction and scaling.
+
+    Reduces ``mid[s, m, r] = (sum_{sk} partial[sk, s, m, r]) * scale`` in
+    ``fp32`` registers, casts to ``B.dtype``, and computes
+    ``y[m, off_s + n] (+)= mid[s, m] @ B[s, lid, 0].T``.
 
     Grid: ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))``.
     NO ``max_loras`` grid axis, NO ``atomic_add``. Supports ``y`` in ``bf16``,
@@ -569,17 +705,30 @@ def _sm120_lora_expand_kernel(
     r_mask = r_offs < R
     r_offs_64 = r_offs.to(tl.int64)
 
-    mid_ptrs = (
-        mid_ptr
-        + pid_s.to(tl.int64) * mid_ss
-        + offs_m_64[:, None] * mid_sm
+    partial_base = (
+        partial_ptr
+        + pid_s.to(tl.int64) * partial_ss
+        + offs_m_64[:, None] * partial_sm
         + r_offs_64[None, :]
     )
-    mid_tile = tl.load(
-        mid_ptrs,
-        mask=m_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    ).to(b_ptr.dtype.element_ty)
+    mid_mask = (m_mask & (lora_ids >= 0))[:, None] & r_mask[None, :]
+
+    if SPLIT_K == 1:
+        mid_acc = tl.load(
+            partial_base,
+            mask=mid_mask,
+            other=0.0,
+        )
+    else:
+        mid_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+        for sk in tl.static_range(SPLIT_K):
+            mid_acc += tl.load(
+                partial_base + sk * partial_sk,
+                mask=mid_mask,
+                other=0.0,
+            )
+
+    mid_tile = (mid_acc * scale).to(b_ptr.dtype.element_ty)
 
     if (min_id == max_id) & (min_id >= 0):
         # Fast path 2: uniform active LoRA across tile -> single B load + single tl.dot.
@@ -847,11 +996,18 @@ def _launch_sm120_lora_fused_triton(
     block_r = compute_block_r(max_rank)
     max_slice_n = max(int(n) for n in output_slices)
 
-    shrink_grid = compute_shrink_grid(m, num_slices)
+    split_k = compute_split_k(m, k, num_slices, block_m=BLOCK_M, block_k=BLOCK_K)
+    k_per_split = compute_k_per_split(k, split_k, block_k=BLOCK_K)
+    shrink_grid = compute_shrink_grid(m, num_slices, split_k=split_k)
     expand_grid = compute_expand_grid(m, max_slice_n, num_slices)
 
-    # Uninitialized intermediate buffer: NO torch.zeros -> ZERO FillFunctor<float>!
-    mid = torch.empty((num_slices, m, max_rank), dtype=torch.float32, device=x.device)
+    # Uninitialized partial buffer: NO torch.zeros -> ZERO FillFunctor<float>!
+    # Stage 1 deterministically writes every valid (sk, slice, m, r) entry.
+    partial = torch.empty(
+        (split_k, num_slices, m, max_rank),
+        dtype=torch.float32,
+        device=x.device,
+    )
 
     # Pad unused slice arguments up to 4 with slice-0 pointers (never dereferenced).
     a_list = [lora_a_stacked[i] if i < num_slices else lora_a_stacked[0] for i in range(4)]
@@ -868,9 +1024,10 @@ def _launch_sm120_lora_fused_triton(
     _sm120_lora_shrink_kernel[shrink_grid](
         x,
         x.stride(0),
-        mid,
-        mid.stride(0),
-        mid.stride(1),
+        partial,
+        partial.stride(0),
+        partial.stride(1),
+        partial.stride(2),
         a_list[0],
         a_list[0].stride(0),
         a_list[0].stride(2),
@@ -889,19 +1046,21 @@ def _launch_sm120_lora_fused_triton(
         k,
         max_rank,
         num_loras,
-        float(scale),
+        k_per_split,
         NUM_SLICES=num_slices,
+        SPLIT_K=split_k,
         BLOCK_M=BLOCK_M,
         BLOCK_R=block_r,
         BLOCK_K=BLOCK_K,
         num_warps=4,
-        num_stages=3,
+        num_stages=2,
     )
 
     _sm120_lora_expand_kernel[expand_grid](
-        mid,
-        mid.stride(0),
-        mid.stride(1),
+        partial,
+        partial.stride(0),
+        partial.stride(1),
+        partial.stride(2),
         y,
         y.stride(0),
         b_list[0],
@@ -929,7 +1088,9 @@ def _launch_sm120_lora_fused_triton(
         m,
         max_rank,
         num_loras,
+        float(scale),
         NUM_SLICES=num_slices,
+        SPLIT_K=split_k,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_R=block_r,
@@ -944,6 +1105,7 @@ def _launch_sm120_lora_fused_triton(
             f"ACTIVE first 2-stage launch: M={m} K={k} R={max_rank} "
             f"num_loras={num_loras} y_dtype={y.dtype} "
             f"slices={tuple(int(n) for n in output_slices)} "
+            f"split_k={split_k} k_per_split={k_per_split} "
             f"shrink_grid={shrink_grid} expand_grid={expand_grid} "
             f"block_r={block_r} add_inputs={add_inputs}"
         )
