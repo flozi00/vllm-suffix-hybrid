@@ -70,7 +70,10 @@ class Tuner:
                 speculator.propose = wrap_propose(speculator.propose, self.store)
         self.tok = tokenizer
         self.rng = random.Random(0)
-        self.stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        # Reuse the device's default (serving) stream during idle ticks so
+        # vLLM's locked per-stream workspace manager (e.g. MarlinMxfp8
+        # marlin_locks allocated during warmup) matches without AssertionError.
+        self.stream = torch.cuda.default_stream(self.device) if self.device.type == "cuda" else None
         self.disabled = self.rolled_back = False
         self.eval_queue, self.eval_steps_at = [], 0
         self.micro_ms_max, self.last_log = 0.0, time.monotonic()

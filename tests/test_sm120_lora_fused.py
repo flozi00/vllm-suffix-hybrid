@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for suffix_hybrid/kernels/sm120_lora_fused.py.
+"""Unit tests for suffix_hybrid/kernels/sm120_lora_fused.py (2-stage SM120 LoRA).
 
 Covers:
   1. Env gating (SUFFIX_SM120_LORA_FUSED off by default, MAX_M / MAX_R parsing,
      inert with a single log line on non-SM120, fail-closed loud on anchor drift).
-  2. Grid / BLOCK_R sizing and Triton kernel AST/constexpr/signature structure
-     (zero host syncs, no HBM scratch, ADD_INPUTS + lora_id==-1 zeroing,
-     custom-op schema inference with mutates_args=["y"]).
-  3. Exact reference parity against an independent per-token naive oracle across:
-     - num_slices in {1, 2, 3, 4} (incl. nemochonk wqkv_gate / w_decay_beta shapes)
-     - multi-LoRA batches with shuffled token ordering
-     - mixed active (>= 0) and inactive (-1) tokens
-     - non-multiple N_s (20, 40), non-multiple K (100), non-pow2 R (12, 24)
-     - add_inputs=True and add_inputs=False (incl. zeroing -1 rows on garbage y)
-     - scale != 1.0, offset_start > 0, bf16 and fp16, no_lora_flag_cpu
-     - M > max_m and unsupported dtype/rank/buffer/None-slice delegation.
-  4. Post-import hook installation, firing, and idempotency with mock
-     PunicaWrapperGPU (both LoRAKernelMeta token_mapping_meta and direct attrs).
+  2. Grid / BLOCK_R sizing (incl. MistralLarge5 wqkv_gate (3072, 9216, 4608, 1536))
+     and strict Triton 3.6 AST verification on both kernels + launcher:
+     - zero FillFunctor (torch.empty, no torch.zeros), zero atomic_add, zero .item()
+     - no .to() on Python scalar ints, no tl.full(..., runtime_int, ...)
+     - tl.dot(..., out_dtype=tl.float32, allow_tf32=False)
+     - min_id / max_id fast paths + vectorized while-loop mixed-LoRA path.
+  3. Exact tile-algorithm simulator verifying Fast Path 1, Fast Path 2, and
+     Mixed-LoRA while-loop dot counts and numerical parity against an
+     independent naive per-token oracle across:
+     - uniform active LoRA, all -1 (inactive/base), mixed 2/3/4 LoRAs per tile
+     - M in (1, 4, 15, 16, 17, 64), R in (1, 8, 16, 32)
+     - slices in (1, 2, 3, 4) incl. exact MistralLarge5 wqkv_gate (3072, 9216, 4608, 1536)
+     - add_inputs in (True, False), y.dtype in (bf16, fp16, fp32)
+     - out-of-range lora_id >= num_loras (incl. int64 wraparound >= 2^32)
+     - non-contiguous & zero-stride edge cases on x, y, A, B, token_lora_indices.
+  4. Custom-op schema inference, CUDA-graph fake-op registration, wrapped
+     PunicaWrapperGPU dispatch/fallbacks across all metadata layouts, and
+     post-import hook installation/firing/idempotency.
 """
 from __future__ import annotations
 
@@ -40,55 +45,16 @@ from suffix_hybrid.kernels import sm120_lora_fused as LF  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Helpers: authentic LoRAKernelMeta builder + independent naive oracle
+# Helpers: independent naive oracle, 2-stage tile simulator, mock Punica
 # ---------------------------------------------------------------------------
-def _build_lora_meta(
-    token_lora_ids: list[int],
-    max_loras: int,
-    *,
-    include_no_lora_slot: bool = True,
-    pad_token_len: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Construct vLLM LoRAKernelMeta tensors from per-token adapter IDs."""
-    m = len(token_lora_ids)
-    total_len = max(m, pad_token_len or m)
-    num_slots = max_loras + (1 if include_no_lora_slot else 0)
-
-    grouped: dict[int, list[int]] = {}
-    for tok_idx, lid in enumerate(token_lora_ids):
-        grouped.setdefault(lid, []).append(tok_idx)
-
-    # Match vLLM LoRAKernelMeta ordering: sorted unique IDs (so -1 comes first
-    # when present), followed by unused -1 slots with count 0.
-    unique_ids = sorted(grouped.keys())
-    assert len(unique_ids) <= num_slots
-
-    active_lora_ids = torch.full((num_slots,), -1, dtype=torch.int32)
-    num_tokens_per_lora = torch.zeros((num_slots,), dtype=torch.int32)
-    lora_token_start_loc = torch.zeros((num_slots + 1,), dtype=torch.int32)
-    token_indices = torch.full((total_len,), -1, dtype=torch.int32)
-
-    cursor = 0
-    for slot, lid in enumerate(unique_ids):
-        toks = grouped[lid]
-        active_lora_ids[slot] = lid
-        num_tokens_per_lora[slot] = len(toks)
-        lora_token_start_loc[slot] = cursor
-        for t in toks:
-            token_indices[cursor] = t
-            cursor += 1
-    for slot in range(len(unique_ids), num_slots + 1):
-        lora_token_start_loc[slot] = cursor
-
-    no_lora = all(lid < 0 for lid in token_lora_ids)
-    no_lora_flag_cpu = torch.tensor([no_lora], dtype=torch.bool, device="cpu")
-    return (
-        active_lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices,
-        no_lora_flag_cpu,
-    )
+def _tol_for(dtype: torch.dtype) -> tuple[float, float]:
+    """Return ``(rtol, atol)`` matching <= 1 output ULP (fp32 vs fp16 vs bf16)."""
+    if dtype == torch.float32:
+        return (2e-5, 2e-5)
+    if dtype == torch.float16:
+        return (2e-3, 2e-3)
+    # bf16 has 7 mantissa bits -> 1 ULP is 2^-7 = 0.0078125 (PyTorch default rtol=1.6e-2)
+    return (1.6e-2, 1e-2)
 
 
 def _naive_per_token_oracle(
@@ -103,9 +69,11 @@ def _naive_per_token_oracle(
     offset_start: int = 0,
     add_inputs: bool = True,
 ) -> torch.Tensor:
-    """Completely independent per-token reference (never uses sorted meta)."""
+    """Completely independent per-token reference (never uses tile/group logic)."""
     out = y_init.clone()
-    for t, lid in enumerate(token_lora_ids):
+    num_loras = int(lora_a_stacked[0].shape[0])
+    for t, raw_lid in enumerate(token_lora_ids):
+        lid = raw_lid if 0 <= raw_lid < num_loras else -1
         col = offset_start
         for s, n_s in enumerate(output_slices):
             if lid < 0:
@@ -127,6 +95,174 @@ def _naive_per_token_oracle(
     return out
 
 
+def _simulate_2stage_triton_tiles(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    lora_a_stacked: tuple[torch.Tensor, ...],
+    lora_b_stacked: tuple[torch.Tensor, ...],
+    scale: float,
+    output_slices: tuple[int, ...],
+    token_lora_indices: torch.Tensor,
+    *,
+    offset_start: int = 0,
+    add_inputs: bool = True,
+    block_m: int = LF.BLOCK_M,
+    block_n: int = LF.BLOCK_N,
+    block_k: int = LF.BLOCK_K,
+) -> dict[str, int]:
+    """Exact CPU simulation of _sm120_lora_shrink_kernel + _sm120_lora_expand_kernel.
+
+    Mirrors the Triton tile-level control flow (min_id/max_id fast paths,
+    vectorized unique-LoRA while loop, uninitialized mid buffer, write_mask)
+    and returns execution counters so tests can verify zero wasted dots.
+    """
+    m, k = int(x.shape[0]), int(x.shape[1])
+    num_slices = len(lora_a_stacked)
+    num_loras = int(lora_a_stacked[0].shape[0])
+    r = int(lora_a_stacked[0].shape[2])
+    max_slice_n = max(int(n) for n in output_slices)
+
+    # Poison mid with NaN to PROVE Stage 1 overwrites every valid element (zero FillFunctor)
+    mid = torch.full((num_slices, m, r), float("nan"), dtype=torch.float32)
+
+    stats = {
+        "shrink_fast1_inactive": 0,
+        "shrink_fast2_uniform": 0,
+        "shrink_mixed_tiles": 0,
+        "shrink_dots": 0,
+        "expand_early_n_exit": 0,
+        "expand_fast1_inactive": 0,
+        "expand_fast2_uniform": 0,
+        "expand_mixed_tiles": 0,
+        "expand_dots": 0,
+    }
+
+    m_tiles = LF.cdiv(m, block_m)
+    n_tiles = LF.cdiv(max_slice_n, block_n)
+
+    def _tile_lora_ids(pid_m: int) -> tuple[torch.Tensor, torch.Tensor]:
+        offs_m = torch.arange(pid_m * block_m, (pid_m + 1) * block_m, dtype=torch.long)
+        m_mask = offs_m < m
+        raw_64 = torch.full((block_m,), -1, dtype=torch.int64)
+        valid_idx = offs_m[m_mask]
+        raw_64[m_mask] = token_lora_indices[valid_idx].to(torch.int64)
+        in_bounds = m_mask & (raw_64 >= 0) & (raw_64 < num_loras)
+        lora_ids = torch.where(in_bounds, raw_64.to(torch.int32), torch.tensor(-1, dtype=torch.int32))
+        return m_mask, lora_ids
+
+    # Stage 1: shrink
+    for pid_m in range(m_tiles):
+        m_mask, lora_ids = _tile_lora_ids(pid_m)
+        min_id = int(torch.where(m_mask, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+        max_id = int(torch.where(m_mask, lora_ids, torch.tensor(-2147483647, dtype=torch.int32)).max().item())
+        m_start = pid_m * block_m
+        m_end = min(m_start + block_m, m)
+        tile_rows = m_end - m_start
+
+        for pid_s in range(num_slices):
+            if max_id < 0:
+                stats["shrink_fast1_inactive"] += 1
+                mid[pid_s, m_start:m_end, :] = 0.0
+            elif min_id == max_id and min_id >= 0:
+                stats["shrink_fast2_uniform"] += 1
+                acc = torch.zeros((block_m, r), dtype=torch.float32)
+                for k_base in range(0, k, block_k):
+                    k_end = min(k_base + block_k, k)
+                    x_tile = torch.zeros((block_m, k_end - k_base), dtype=x.dtype)
+                    x_tile[:tile_rows] = x[m_start:m_end, k_base:k_end]
+                    a_tile = lora_a_stacked[pid_s][min_id, 0, :, k_base:k_end]
+                    acc = acc + (x_tile.float() @ a_tile.float().t())
+                stats["shrink_dots"] += 1
+                mid[pid_s, m_start:m_end, :] = (acc[:tile_rows] * float(scale))
+            else:
+                stats["shrink_mixed_tiles"] += 1
+                acc = torch.zeros((block_m, r), dtype=torch.float32)
+                rem = m_mask & (lora_ids >= 0)
+                while int(rem.to(torch.int32).max().item()) > 0:
+                    cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+                    row_match = rem & (lora_ids == cur_id)
+                    dot_acc = torch.zeros((block_m, r), dtype=torch.float32)
+                    for k_base in range(0, k, block_k):
+                        k_end = min(k_base + block_k, k)
+                        x_tile = torch.zeros((block_m, k_end - k_base), dtype=x.dtype)
+                        x_tile[:tile_rows] = x[m_start:m_end, k_base:k_end]
+                        x_tile = torch.where(row_match[:, None], x_tile, torch.zeros_like(x_tile))
+                        a_tile = lora_a_stacked[pid_s][cur_id, 0, :, k_base:k_end]
+                        dot_acc = dot_acc + (x_tile.float() @ a_tile.float().t())
+                    stats["shrink_dots"] += 1
+                    acc = torch.where(row_match[:, None], dot_acc, acc)
+                    rem = rem & (lora_ids != cur_id)
+                mid[pid_s, m_start:m_end, :] = (acc[:tile_rows] * float(scale))
+
+    assert not torch.isnan(mid).any(), "Stage 1 left NaN in mid!"
+
+    # Stage 2: expand
+    slice_offs = []
+    running = int(offset_start)
+    for n_s in output_slices:
+        slice_offs.append(running)
+        running += int(n_s)
+
+    for pid_m in range(m_tiles):
+        m_mask, lora_ids = _tile_lora_ids(pid_m)
+        min_id = int(torch.where(m_mask, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+        max_id = int(torch.where(m_mask, lora_ids, torch.tensor(-2147483647, dtype=torch.int32)).max().item())
+        m_start = pid_m * block_m
+        m_end = min(m_start + block_m, m)
+        tile_rows = m_end - m_start
+
+        for pid_s in range(num_slices):
+            cur_n = int(output_slices[pid_s])
+            cur_off = slice_offs[pid_s]
+            b_dtype = lora_b_stacked[pid_s].dtype
+
+            for pid_n in range(n_tiles):
+                n_start = pid_n * block_n
+                if n_start >= cur_n:
+                    stats["expand_early_n_exit"] += 1
+                    continue
+                n_end = min(n_start + block_n, cur_n)
+                n_cols = n_end - n_start
+
+                if max_id < 0:
+                    stats["expand_fast1_inactive"] += 1
+                    if not add_inputs:
+                        y[m_start:m_end, cur_off + n_start : cur_off + n_end] = 0
+                    continue
+
+                mid_tile = torch.zeros((block_m, r), dtype=b_dtype)
+                mid_tile[:tile_rows] = mid[pid_s, m_start:m_end, :].to(b_dtype)
+
+                if min_id == max_id and min_id >= 0:
+                    stats["expand_fast2_uniform"] += 1
+                    b_tile = lora_b_stacked[pid_s][min_id, 0, n_start:n_end, :]
+                    delta = mid_tile.float() @ b_tile.float().t()
+                    stats["expand_dots"] += 1
+                else:
+                    stats["expand_mixed_tiles"] += 1
+                    delta = torch.zeros((block_m, n_cols), dtype=torch.float32)
+                    rem = m_mask & (lora_ids >= 0)
+                    while int(rem.to(torch.int32).max().item()) > 0:
+                        cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+                        row_match = rem & (lora_ids == cur_id)
+                        b_tile = lora_b_stacked[pid_s][cur_id, 0, n_start:n_end, :]
+                        cur_delta = mid_tile.float() @ b_tile.float().t()
+                        stats["expand_dots"] += 1
+                        delta = torch.where(row_match[:, None], cur_delta, delta)
+                        rem = rem & (lora_ids != cur_id)
+
+                delta_valid = delta[:tile_rows]
+                if add_inputs:
+                    active_rows = (lora_ids[:tile_rows] >= 0)
+                    y_slice = y[m_start:m_end, cur_off + n_start : cur_off + n_end]
+                    prev = y_slice[active_rows].float()
+                    y_slice[active_rows] = (prev + delta_valid[active_rows]).to(y.dtype)
+                else:
+                    y[m_start:m_end, cur_off + n_start : cur_off + n_end] = delta_valid.to(y.dtype)
+
+    return stats
+
+
 def _make_lora_weights(
     num_loras: int,
     max_rank: int,
@@ -146,31 +282,53 @@ def _make_lora_weights(
     return tuple(a_list), tuple(b_list)
 
 
+def _make_token_lora_tensor(
+    token_lora_ids: list[int],
+    *,
+    dtype: torch.dtype = torch.int64,
+    pad_len: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m = len(token_lora_ids)
+    total = max(m, pad_len or m)
+    t = torch.full((total,), -1, dtype=dtype)
+    if m > 0:
+        t[:m] = torch.tensor(token_lora_ids, dtype=dtype)
+    no_lora = all(lid < 0 for lid in token_lora_ids)
+    no_lora_flag_cpu = torch.tensor([no_lora], dtype=torch.bool, device="cpu")
+    return t, no_lora_flag_cpu
+
+
 def _make_mock_punica_module(
     *,
-    use_token_mapping_meta: bool = True,
+    meta_layout: str = "property",
     record_orig_calls: list[dict[str, Any]] | None = None,
 ) -> types.ModuleType:
-    """Create a realistic mock ``vllm.lora.punica_wrapper.punica_gpu`` module."""
+    """Create a realistic mock ``vllm.lora.punica_wrapper.punica_gpu`` module.
+
+    ``meta_layout`` selects how per-token LoRA indices are exposed:
+      - ``"property"``: PunicaWrapperBase ``_token_lora_indices`` + ``@property token_lora_indices``
+        + ``token_mapping_meta.no_lora_flag_cpu`` (matches real vLLM PunicaWrapperGPU)
+      - ``"private_attr"``: direct ``_token_lora_indices`` + ``no_lora_flag_cpu``
+      - ``"token_mapping_meta"``: ``token_mapping_meta.token_lora_mapping`` + ``no_lora_flag_cpu``
+    """
     mod = types.ModuleType(LF.TARGET_MODULE)
     calls = record_orig_calls if record_orig_calls is not None else []
 
-    if use_token_mapping_meta:
+    if meta_layout == "property":
 
-        class PunicaWrapperGPU:
-            def __init__(self, meta_tuple):
-                (
-                    active_lora_ids,
-                    num_tokens_per_lora,
-                    lora_token_start_loc,
-                    token_indices,
-                    no_lora_flag_cpu,
-                ) = meta_tuple
+        class PunicaWrapperBase:
+            def __init__(self, token_lora: torch.Tensor):
+                self._token_lora_indices = token_lora
+
+            @property
+            def token_lora_indices(self) -> torch.Tensor:
+                return self._token_lora_indices
+
+        class PunicaWrapperGPU(PunicaWrapperBase):
+            def __init__(self, meta_tuple: tuple[torch.Tensor, torch.Tensor]):
+                tok_lora, no_lora_flag_cpu = meta_tuple
+                super().__init__(tok_lora)
                 self.token_mapping_meta = types.SimpleNamespace(
-                    active_lora_ids=active_lora_ids,
-                    num_tokens_per_lora=num_tokens_per_lora,
-                    lora_token_start_loc=lora_token_start_loc,
-                    token_indices_sorted_by_lora_ids=token_indices,
                     no_lora_flag_cpu=no_lora_flag_cpu,
                 )
 
@@ -195,8 +353,6 @@ def _make_mock_punica_module(
                         "kwargs": dict(kwargs),
                     }
                 )
-                # Compute exact result via reference so caller observes valid y
-                meta = self.token_mapping_meta
                 if all(a is not None for a in lora_a_stacked) and all(
                     b is not None for b in lora_b_stacked
                 ):
@@ -207,29 +363,17 @@ def _make_mock_punica_module(
                         lora_b_stacked,
                         scale,
                         output_slices,
-                        meta.active_lora_ids,
-                        meta.num_tokens_per_lora,
-                        meta.lora_token_start_loc,
-                        meta.token_indices_sorted_by_lora_ids,
+                        self.token_lora_indices,
                         offset_start=int(kwargs.get("offset_start", 0)),
                         add_inputs=bool(kwargs.get("add_inputs", True)),
                     )
 
-    else:
+    elif meta_layout == "private_attr":
 
         class PunicaWrapperGPU:
-            def __init__(self, meta_tuple):
-                (
-                    lora_ids,
-                    num_tokens_per_lora,
-                    lora_token_start_loc,
-                    token_indices,
-                    no_lora_flag_cpu,
-                ) = meta_tuple
-                self.lora_ids = lora_ids
-                self.num_tokens_per_lora = num_tokens_per_lora
-                self.lora_token_start_loc = lora_token_start_loc
-                self.token_indices_sorted_by_lora_ids = token_indices
+            def __init__(self, meta_tuple: tuple[torch.Tensor, torch.Tensor]):
+                tok_lora, no_lora_flag_cpu = meta_tuple
+                self._token_lora_indices = tok_lora
                 self.no_lora_flag_cpu = no_lora_flag_cpu
 
             def add_lora_linear(
@@ -255,13 +399,51 @@ def _make_mock_punica_module(
                         lora_b_stacked,
                         scale,
                         output_slices,
-                        self.lora_ids,
-                        self.num_tokens_per_lora,
-                        self.lora_token_start_loc,
-                        self.token_indices_sorted_by_lora_ids,
+                        self._token_lora_indices,
                         offset_start=int(kwargs.get("offset_start", 0)),
                         add_inputs=bool(kwargs.get("add_inputs", True)),
                     )
+
+    elif meta_layout == "token_mapping_meta":
+
+        class PunicaWrapperGPU:
+            def __init__(self, meta_tuple: tuple[torch.Tensor, torch.Tensor]):
+                tok_lora, no_lora_flag_cpu = meta_tuple
+                self.token_mapping_meta = types.SimpleNamespace(
+                    token_lora_mapping=tok_lora,
+                    no_lora_flag_cpu=no_lora_flag_cpu,
+                )
+
+            def add_lora_linear(
+                self,
+                y: torch.Tensor,
+                x: torch.Tensor,
+                lora_a_stacked: tuple[torch.Tensor, ...],
+                lora_b_stacked: tuple[torch.Tensor, ...],
+                scale: float,
+                output_slices: tuple[int, ...],
+                *,
+                buffer: torch.Tensor | None = None,
+                **kwargs: Any,
+            ) -> None:
+                calls.append({"m": int(x.shape[0]), "kwargs": dict(kwargs)})
+                if all(a is not None for a in lora_a_stacked) and all(
+                    b is not None for b in lora_b_stacked
+                ):
+                    LF._lora_fused_reference(
+                        y,
+                        x,
+                        lora_a_stacked,
+                        lora_b_stacked,
+                        scale,
+                        output_slices,
+                        self.token_mapping_meta.token_lora_mapping,
+                        offset_start=int(kwargs.get("offset_start", 0)),
+                        add_inputs=bool(kwargs.get("add_inputs", True)),
+                    )
+
+    else:
+        raise ValueError(f"unknown meta_layout={meta_layout!r}")
 
     mod.PunicaWrapperGPU = PunicaWrapperGPU
     return mod
@@ -368,7 +550,7 @@ def test_fail_closed_on_anchor_drift(monkeypatch):
 
     class PunicaWrapperGPU:
         def __init__(self):
-            self.token_mapping_meta = None
+            self._token_lora_indices = None
 
     no_meth_mod.PunicaWrapperGPU = PunicaWrapperGPU
     with pytest.raises(RuntimeError, match="anchor drift.*add_lora_linear"):
@@ -379,7 +561,7 @@ def test_fail_closed_on_anchor_drift(monkeypatch):
 
     class PunicaWrapperGPU_BadSig:
         def __init__(self):
-            self.token_mapping_meta = None
+            self._token_lora_indices = None
 
         def add_lora_linear(self, y, x, a_weights, b_weights, scale, slices):
             pass
@@ -401,25 +583,25 @@ def test_fail_closed_on_anchor_drift(monkeypatch):
             pass
 
     bad_meta_mod.PunicaWrapperGPU = PunicaWrapperGPU_NoMeta
-    with pytest.raises(RuntimeError, match="anchor drift.*metadata"):
+    with pytest.raises(RuntimeError, match="anchor drift.*per-token"):
         LF.apply(bad_meta_mod)
 
-    # 5. Runtime instance metadata drift (token_mapping_meta missing required tensor)
-    ok_mod = _make_mock_punica_module()
+    # 5. Runtime instance metadata drift (missing per-token LoRA Tensor)
+    ok_mod = _make_mock_punica_module(meta_layout="property")
     assert LF.apply(ok_mod) is True
-    inst = ok_mod.PunicaWrapperGPU(_build_lora_meta([0, 1], max_loras=2))
-    del inst.token_mapping_meta.lora_token_start_loc
+    inst = ok_mod.PunicaWrapperGPU(_make_token_lora_tensor([0, 1]))
+    inst._token_lora_indices = None  # type: ignore[assignment]
     a, b = _make_lora_weights(2, 16, 32, (64,), torch.bfloat16)
     x = torch.randn(2, 32, dtype=torch.bfloat16)
     y = torch.zeros(2, 64, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="anchor drift.*lora_token_start_loc"):
+    with pytest.raises(RuntimeError, match="anchor drift.*per-token LoRA"):
         inst.add_lora_linear(y, x, a, b, 1.0, (64,))
 
 
 # ===========================================================================
-# 2. Grid / BLOCK_R sizing, Triton AST inspection, and custom-op schema
+# 2. Grid / BLOCK_R sizing, Triton 3.6 AST verification, and custom-op schema
 # ===========================================================================
-def test_compute_block_r_and_grid():
+def test_compute_block_r_and_2stage_grids():
     assert LF.compute_block_r(1) == 16
     assert LF.compute_block_r(8) == 16
     assert LF.compute_block_r(16) == 16
@@ -430,68 +612,159 @@ def test_compute_block_r_and_grid():
     with pytest.raises(ValueError):
         LF.compute_block_r(0)
 
-    # Nemochonk shapes:
-    # wqkv_gate (4-slice, max_n=4096): N_CTAS capped at 8
-    assert LF.compute_grid(m=16, max_slice_n=4096, num_lora_slots=5, num_slices=4) == (8, 1, 20)
-    assert LF.compute_grid(m=64, max_slice_n=4096, num_lora_slots=5, num_slices=4) == (8, 4, 20)
-    # qkv_proj (3-slice, max_n=512): N_CTAS = 4
-    assert LF.compute_grid(m=17, max_slice_n=512, num_lora_slots=4, num_slices=3) == (4, 2, 12)
-    # w_decay_beta (2-slice, N_s=(20, 40)): N_CTAS = 1
-    assert LF.compute_grid(m=1, max_slice_n=40, num_lora_slots=5, num_slices=2) == (1, 1, 10)
-    # 1-slice o_proj (N=300): N_CTAS = 3
-    assert LF.compute_grid(m=33, max_slice_n=300, num_lora_slots=3, num_slices=1) == (3, 3, 3)
+    # MistralLarge5 wqkv_gate (3072, 9216, 4608, 1536): 4 slices, max_slice_n = 9216
+    assert LF.compute_shrink_grid(m=16, num_slices=4) == (1, 4)
+    assert LF.compute_expand_grid(m=16, max_slice_n=9216, num_slices=4) == (1, 4, 72)
+    assert LF.compute_shrink_grid(m=64, num_slices=4) == (4, 4)
+    assert LF.compute_expand_grid(m=64, max_slice_n=9216, num_slices=4) == (4, 4, 72)
+
+    # Edge M values: 1, 15, 17
+    assert LF.compute_shrink_grid(m=1, num_slices=1) == (1, 1)
+    assert LF.compute_shrink_grid(m=15, num_slices=2) == (1, 2)
+    assert LF.compute_shrink_grid(m=17, num_slices=3) == (2, 3)
+    assert LF.compute_expand_grid(m=17, max_slice_n=40, num_slices=2) == (2, 2, 1)
 
 
-def test_triton_kernel_ast_signature_and_constexprs():
-    kernel_fn = getattr(LF._sm120_lora_fused_kernel, "fn", LF._sm120_lora_fused_kernel)
-    src = inspect.getsource(kernel_fn)
+def _inspect_triton_kernel(kernel_obj) -> tuple[str, ast.FunctionDef]:
+    fn = getattr(kernel_obj, "fn", kernel_obj)
+    src = inspect.getsource(fn)
     tree = ast.parse(src)
     fn_def = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
-    assert fn_def.name == "_sm120_lora_fused_kernel"
+    return src, fn_def
 
-    # Verify required tl.constexpr annotations on parameters
+
+def _assert_triton_36_rules(
+    src: str,
+    fn_def: ast.FunctionDef,
+    expected_constexpr: set[str],
+    scalar_param_names: set[str],
+    min_dot_count: int,
+) -> None:
     constexpr_params = {
         arg.arg
         for arg in fn_def.args.args
         if arg.annotation is not None and "constexpr" in ast.unparse(arg.annotation)
     }
-    expected_constexpr = {
-        "NUM_SLICES",
-        "N_CTAS",
-        "BLOCK_M",
-        "BLOCK_R",
-        "BLOCK_N",
-        "BLOCK_K",
-        "ADD_INPUTS",
-    }
     assert expected_constexpr.issubset(constexpr_params)
 
-    # Ensure NO local `: tl.constexpr` AnnAssign (breaks some Triton JIT versions)
+    # Rule: NO local `: tl.constexpr` AnnAssign
     for node in ast.walk(fn_def):
         if isinstance(node, ast.AnnAssign) and node.annotation is not None:
             assert "constexpr" not in ast.unparse(node.annotation)
 
-    # Verify two tl.dot calls with out_dtype=tl.float32 (shrink + expand), tl.trans,
-    # zero .item() syncs, and explicit lora_id < 0 handling.
+    # Rule: NO tl.full, NO tl.atomic_add, NO .item()
+    for node in ast.walk(fn_def):
+        if isinstance(node, ast.Call):
+            callee = ast.unparse(node.func)
+            assert callee != "tl.full", f"forbidden tl.full in {fn_def.name}"
+            assert callee != "tl.atomic_add", f"forbidden tl.atomic_add in {fn_def.name}"
+            if isinstance(node.func, ast.Attribute):
+                assert node.func.attr != "item", f"forbidden .item() in {fn_def.name}"
+                # Rule: NO .to() on Python scalar int/float parameters
+                if node.func.attr == "to" and isinstance(node.func.value, ast.Name):
+                    assert node.func.value.id not in scalar_param_names, (
+                        f"forbidden .to() on scalar parameter {node.func.value.id!r} "
+                        f"in {fn_def.name}"
+                    )
+
+    # Rule: Every tl.dot specifies out_dtype=tl.float32 and allow_tf32=False
     dot_calls = [
         n
         for n in ast.walk(fn_def)
         if isinstance(n, ast.Call) and ast.unparse(n.func) == "tl.dot"
     ]
-    assert len(dot_calls) == 2
+    assert len(dot_calls) >= min_dot_count
     for call in dot_calls:
         kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
         assert kw.get("out_dtype") == "tl.float32"
+        assert kw.get("allow_tf32") == "False"
 
-    assert "tl.trans" in src
-    assert ".item()" not in src
-    assert "lora_id < 0" in src
-    assert "pid_n * BLOCK_N >= cur_n" in src
-    assert "if ADD_INPUTS:" in src
+    # Rule: Mixed-LoRA vectorized while loop condition present
+    while_conds = [
+        ast.unparse(n.test) for n in ast.walk(fn_def) if isinstance(n, ast.While)
+    ]
+    assert any("tl.max(rem.to(tl.int32), axis=0) > 0" in c for c in while_conds)
+
+    # Rule: Avoid -2147483648 int64 literal promotion (use -2147483647)
+    assert "-2147483648" not in src
+    assert "2147483647" in src
+    assert "min_id" in src and "max_id" in src
 
 
-def test_custom_op_schema_and_direct_register_registration(monkeypatch):
-    # Verify torch.library.infer_schema accepts our exact custom op signature
+def test_triton_36_ast_both_kernels_and_zero_fillfunctor_launcher():
+    # Stage 1: shrink kernel
+    shrink_src, shrink_def = _inspect_triton_kernel(LF._sm120_lora_shrink_kernel)
+    assert shrink_def.name == "_sm120_lora_shrink_kernel"
+    _assert_triton_36_rules(
+        shrink_src,
+        shrink_def,
+        expected_constexpr={"NUM_SLICES", "BLOCK_M", "BLOCK_R", "BLOCK_K"},
+        scalar_param_names={
+            "x_sm",
+            "mid_ss",
+            "mid_sm",
+            "a0_s0",
+            "a0_sr",
+            "a1_s0",
+            "a1_sr",
+            "a2_s0",
+            "a2_sr",
+            "a3_s0",
+            "a3_sr",
+            "token_lora_s0",
+            "M",
+            "K",
+            "R",
+            "num_loras",
+            "scale",
+        },
+        min_dot_count=2,  # Fast path 2 + mixed path
+    )
+
+    # Stage 2: expand kernel
+    expand_src, expand_def = _inspect_triton_kernel(LF._sm120_lora_expand_kernel)
+    assert expand_def.name == "_sm120_lora_expand_kernel"
+    _assert_triton_36_rules(
+        expand_src,
+        expand_def,
+        expected_constexpr={"NUM_SLICES", "BLOCK_M", "BLOCK_N", "BLOCK_R", "ADD_INPUTS"},
+        scalar_param_names={
+            "mid_ss",
+            "mid_sm",
+            "y_sm",
+            "b0_s0",
+            "b0_sn",
+            "b1_s0",
+            "b1_sn",
+            "b2_s0",
+            "b2_sn",
+            "b3_s0",
+            "b3_sn",
+            "n0",
+            "n1",
+            "n2",
+            "n3",
+            "off0",
+            "off1",
+            "off2",
+            "off3",
+            "token_lora_s0",
+            "M",
+            "R",
+            "num_loras",
+        },
+        min_dot_count=2,  # Fast path 2 + mixed path
+    )
+    assert "if n_start >= cur_n:" in expand_src
+    assert "if ADD_INPUTS:" in expand_src
+
+    # Launcher: MUST use torch.empty for mid (ZERO FillFunctor<float>, NO torch.zeros)
+    launcher_src = inspect.getsource(LF._launch_sm120_lora_fused_triton)
+    assert "torch.empty(" in launcher_src
+    assert "torch.zeros(" not in launcher_src
+
+
+def test_custom_op_schema_and_cuda_graph_fake_impl(monkeypatch):
     registered: list[dict[str, Any]] = []
 
     def _fake_direct_register_custom_op(
@@ -511,9 +784,6 @@ def test_custom_op_schema_and_direct_register_registration(monkeypatch):
                 "fake_impl": fake_impl,
             }
         )
-        # Expose on torch.ops.vllm namespace for test lookup
-        if not hasattr(torch.ops, "vllm"):
-            pass
         vllm_ns = getattr(torch.ops, "vllm")
         monkeypatch.setattr(vllm_ns, op_name, op_func, raising=False)
 
@@ -530,7 +800,9 @@ def test_custom_op_schema_and_direct_register_registration(monkeypatch):
     assert "Tensor(a0!) y" in rec["schema"]
     assert "Tensor[] lora_a_stacked" in rec["schema"]
     assert "Tensor[] lora_b_stacked" in rec["schema"]
-    assert rec["fake_impl"](*[None] * 16) is None
+    assert "Tensor token_lora_indices" in rec["schema"]
+    # Fake impl for Dynamo / CUDA graph tracing returns None and does not touch args
+    assert rec["fake_impl"](*[None] * 13) is None
 
     # Idempotent second call does not re-register
     op2 = LF._ensure_custom_op()
@@ -539,80 +811,294 @@ def test_custom_op_schema_and_direct_register_registration(monkeypatch):
 
 
 # ===========================================================================
-# 3. Exact reference oracle & end-to-end CPU path parity
+# 3. Exact 2-stage parity across shapes, ranks, slices, dtypes, and patterns
 # ===========================================================================
-@pytest.mark.parametrize("output_slices", [
-    (64,),                    # 1-slice (o_proj / w1 / w2)
-    (20, 40),                 # 2-slice non-multiple N_s (w_decay_beta)
-    (128, 64, 64),            # 3-slice (qkv_proj)
-    (256, 20, 40, 192),       # 4-slice heterogeneous (wqkv_gate + non-multiple N_s)
-])
+@pytest.mark.parametrize("pattern", ["uniform", "all_inactive", "mixed_2", "mixed_3", "mixed_4"])
+@pytest.mark.parametrize("m", [1, 4, 15, 16, 17, 64])
 @pytest.mark.parametrize("add_inputs", [True, False])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_reference_exact_parity_all_slices_and_mixed_loras(
-    output_slices, add_inputs, dtype
-):
-    torch.manual_seed(42)
+def test_2stage_patterns_and_m_sweep_with_dot_counts(pattern, m, add_inputs):
+    torch.manual_seed(100 + m)
     num_loras = 4
-    max_rank = 24  # non-pow2 rank (<= 32)
-    k = 100        # non-multiple of BLOCK_K=64
+    k = 140  # non-multiple of BLOCK_K=128
+    r = 24
+    slices = (20, 40, 130)  # heterogeneous, non-multiple of BLOCK_N=128
+    total_n = sum(slices)
+    dtype = torch.bfloat16
     scale = 0.75
-    # Shuffled multi-LoRA batch with mixed active (0,1,2,3) and inactive (-1) tokens
-    token_lora_ids = [2, -1, 0, 3, -1, 1, 2, 0, -1, 3, 1, 0, 2, -1, 3, 1, 0, 2, -1]
-    m = len(token_lora_ids)
-    total_n = sum(output_slices)
+
+    if pattern == "uniform":
+        token_lora_ids = [2] * m
+    elif pattern == "all_inactive":
+        token_lora_ids = [-1] * m
+    elif pattern == "mixed_2":
+        token_lora_ids = [([0, 3][i % 2]) if m >= 2 else 0 for i in range(m)]
+    elif pattern == "mixed_3":
+        token_lora_ids = [([2, -1, 0, 1][i % 4]) for i in range(m)]
+    else:  # mixed_4
+        token_lora_ids = [([3, 1, 0, 2, -1][i % 5]) for i in range(m)]
 
     x = torch.randn(m, k, dtype=dtype)
-    if add_inputs:
-        y_init = torch.randn(m, total_n, dtype=dtype)
-    else:
-        # Poison with non-zero garbage so zeroing of -1 tokens is strictly tested
-        y_init = torch.full((m, total_n), 13.5, dtype=dtype)
-
-    a_stacked, b_stacked = _make_lora_weights(
-        num_loras, max_rank, k, output_slices, dtype, extra_b_rows=5
-    )
-    lora_ids, num_toks, start_loc, tok_idx, _ = _build_lora_meta(
-        token_lora_ids, max_loras=num_loras, pad_token_len=m + 8
-    )
+    y_init = torch.randn(m, total_n, dtype=dtype) if add_inputs else torch.full((m, total_n), 9.5, dtype=dtype)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, dtype, extra_b_rows=3)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64, pad_len=m + 10)
 
     y_ref = y_init.clone()
     LF._lora_fused_reference(
-        y_ref,
-        x,
-        a_stacked,
-        b_stacked,
-        scale,
-        output_slices,
-        lora_ids,
-        num_toks,
-        start_loc,
-        tok_idx,
-        add_inputs=add_inputs,
-    )
-    y_naive = _naive_per_token_oracle(
-        y_init,
-        x,
-        a_stacked,
-        b_stacked,
-        scale,
-        output_slices,
-        token_lora_ids,
-        add_inputs=add_inputs,
+        y_ref, x, a_stacked, b_stacked, scale, slices, tok_lora, add_inputs=add_inputs
     )
 
-    # Batched fp32 BLAS vs single-row matvec can differ by 1 fp32 ULP at an
-    # fp16/bf16 rounding midpoint, so check <= 1 output ULP (rtol=2e-3, atol=2e-3)
-    # and exact bitwise equality on untouched/zeroed inactive (-1) rows.
-    torch.testing.assert_close(y_ref, y_naive, rtol=2e-3, atol=2e-3)
-    # Verify inactive (-1) rows specifically
-    inactive_rows = [i for i, lid in enumerate(token_lora_ids) if lid < 0]
-    if add_inputs:
-        assert torch.equal(y_ref[inactive_rows], y_init[inactive_rows])
-    else:
-        assert torch.equal(
-            y_ref[inactive_rows], torch.zeros_like(y_ref[inactive_rows])
+    y_sim = y_init.clone()
+    stats = _simulate_2stage_triton_tiles(
+        y_sim, x, a_stacked, b_stacked, scale, slices, tok_lora, add_inputs=add_inputs
+    )
+
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, scale, slices, token_lora_ids, add_inputs=add_inputs
+    )
+
+    rtol, atol = _tol_for(dtype)
+    torch.testing.assert_close(y_ref, y_naive, rtol=rtol, atol=atol)
+    torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
+
+    # Verify inactive rows specifically (bitwise untouched if add_inputs, exact 0 if not)
+    inactive = [i for i, lid in enumerate(token_lora_ids) if lid < 0]
+    if inactive:
+        if add_inputs:
+            assert torch.equal(y_ref[inactive], y_init[inactive])
+            assert torch.equal(y_sim[inactive], y_init[inactive])
+        else:
+            assert torch.equal(y_ref[inactive], torch.zeros_like(y_ref[inactive]))
+            assert torch.equal(y_sim[inactive], torch.zeros_like(y_sim[inactive]))
+
+    # Verify fast-path engagement & dot counts!
+    m_tiles = LF.cdiv(m, LF.BLOCK_M)
+    if pattern == "all_inactive":
+        assert stats["shrink_dots"] == 0
+        assert stats["expand_dots"] == 0
+        assert stats["shrink_fast1_inactive"] == m_tiles * len(slices)
+    elif pattern == "uniform":
+        assert stats["shrink_fast2_uniform"] == m_tiles * len(slices)
+        assert stats["shrink_dots"] == m_tiles * len(slices)
+        assert stats["shrink_mixed_tiles"] == 0
+        assert stats["expand_mixed_tiles"] == 0
+
+
+@pytest.mark.parametrize("r", [1, 8, 16, 32])
+@pytest.mark.parametrize("y_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_rank_and_y_dtype_matrix(r, y_dtype, x_dtype, add_inputs):
+    if x_dtype == torch.float16 and y_dtype == torch.bfloat16:
+        # Cross half-precision (x=fp16, y=bf16) is intentionally rejected; test (fp16, fp16) instead
+        y_dtype = torch.float16
+    torch.manual_seed(7 + r)
+    num_loras = 4
+    m, k = 19, 96
+    slices = (32, 64)
+    total_n = sum(slices)
+    token_lora_ids = [1, -1, 0, 3, 2, 1, -1, 0, 2, 3, 1, 0, -1, 2, 3, 0, 2, 2, 2]
+
+    x = torch.randn(m, k, dtype=x_dtype)
+    y_init = torch.randn(m, total_n, dtype=y_dtype) if add_inputs else torch.full((m, total_n), -4.25, dtype=y_dtype)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, x_dtype)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int32)
+
+    ok, reason = LF._validate_fused_inputs(
+        y_init, x, a_stacked, b_stacked, slices, 0, tok_lora, LF.DEFAULT_MAX_R
+    )
+    assert ok, f"expected eligible for x={x_dtype}, y={y_dtype}, r={r}: {reason}"
+
+    y_ref = y_init.clone()
+    LF._lora_fused_reference(
+        y_ref, x, a_stacked, b_stacked, 1.25, slices, tok_lora, add_inputs=add_inputs
+    )
+    y_sim = y_init.clone()
+    _simulate_2stage_triton_tiles(
+        y_sim, x, a_stacked, b_stacked, 1.25, slices, tok_lora, add_inputs=add_inputs
+    )
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, 1.25, slices, token_lora_ids, add_inputs=add_inputs
+    )
+    rtol_x, atol_x = _tol_for(x_dtype)
+    rtol_y, atol_y = _tol_for(y_dtype)
+    # Stage 2 casts mid (fp32) to x_dtype before mid @ B.T, so when y is fp32
+    # with half-precision x/A/B, rounding is bounded by x_dtype precision.
+    rtol = max(rtol_x, rtol_y) if x_dtype != torch.float16 or y_dtype != torch.float32 else 1e-2
+    atol = max(atol_x, atol_y) if x_dtype != torch.float16 or y_dtype != torch.float32 else 1e-2
+    torch.testing.assert_close(y_ref, y_naive, rtol=rtol, atol=atol)
+    torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "output_slices",
+    [
+        (128,),                         # 1-slice
+        (20, 40),                       # 2-slice non-multiple
+        (128, 64, 64),                  # 3-slice
+        (3072, 9216, 4608, 1536),       # 4-slice exact MistralLarge5 wqkv_gate!
+    ],
+)
+@pytest.mark.parametrize("y_dtype", [torch.bfloat16, torch.float32])
+def test_all_slice_counts_including_ml5_wqkv_gate(output_slices, y_dtype):
+    torch.manual_seed(314)
+    num_loras = 4
+    r = 32
+    k = 64
+    m = 17  # crosses 16-row tile boundary (tile 0 mixed, tile 1 single row)
+    token_lora_ids = [0, 1, -1, 2, 3, 0, 1, 2, 3, -1, 0, 0, 1, 1, 2, 3, 2]
+    total_n = sum(output_slices)
+
+    x = torch.randn(m, k, dtype=torch.bfloat16)
+    y_init = torch.randn(m, total_n, dtype=y_dtype)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, output_slices, torch.bfloat16)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64)
+
+    ok, reason = LF._validate_fused_inputs(
+        y_init, x, a_stacked, b_stacked, output_slices, 0, tok_lora, LF.DEFAULT_MAX_R
+    )
+    assert ok, reason
+
+    y_ref = y_init.clone()
+    LF._lora_fused_reference(
+        y_ref, x, a_stacked, b_stacked, 0.5, output_slices, tok_lora, add_inputs=True
+    )
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, 0.5, output_slices, token_lora_ids, add_inputs=True
+    )
+    rtol, atol = _tol_for(y_dtype)
+    torch.testing.assert_close(y_ref, y_naive, rtol=rtol, atol=atol)
+
+    # Also verify exact Stage 2 early-N exit count on ML5 wqkv_gate
+    if output_slices == (3072, 9216, 4608, 1536):
+        y_sim = y_init.clone()
+        stats = _simulate_2stage_triton_tiles(
+            y_sim, x, a_stacked, b_stacked, 0.5, output_slices, tok_lora, add_inputs=True
         )
+        torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
+        # Per m-tile: slice 0 has 72-24=48 skipped, slice 1 has 0, slice 2 has 72-36=36, slice 3 has 72-12=60
+        assert stats["expand_early_n_exit"] == LF.cdiv(m, LF.BLOCK_M) * (48 + 0 + 36 + 60)
+
+
+def test_out_of_range_lora_ids_clamped_to_inactive():
+    """lora_id >= num_loras, negative < -1, and int64 wraparound >= 2^32 clamp to -1."""
+    torch.manual_seed(99)
+    num_loras = 3
+    m, k, r = 8, 64, 16
+    slices = (32, 48)
+    total_n = sum(slices)
+    # Includes valid (0, 2), -1, -7, num_loras (3), num_loras+10 (13), and 1<<32 (wraparound test!)
+    token_lora_ids = [0, 3, -1, 1 << 32, 2, -7, 13, (1 << 33) + 1]
+
+    x = torch.randn(m, k, dtype=torch.bfloat16)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, torch.bfloat16)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64)
+
+    for add_inputs in (True, False):
+        y_init = torch.full((m, total_n), 6.25, dtype=torch.float32)
+        y_ref = y_init.clone()
+        LF._lora_fused_reference(
+            y_ref, x, a_stacked, b_stacked, 1.0, slices, tok_lora, add_inputs=add_inputs
+        )
+        y_sim = y_init.clone()
+        _simulate_2stage_triton_tiles(
+            y_sim, x, a_stacked, b_stacked, 1.0, slices, tok_lora, add_inputs=add_inputs
+        )
+        y_naive = _naive_per_token_oracle(
+            y_init, x, a_stacked, b_stacked, 1.0, slices, token_lora_ids, add_inputs=add_inputs
+        )
+        torch.testing.assert_close(y_ref, y_naive, rtol=2e-5, atol=2e-5)
+        torch.testing.assert_close(y_sim, y_naive, rtol=2e-5, atol=2e-5)
+
+        oob_rows = [1, 2, 3, 5, 6, 7]
+        if add_inputs:
+            assert torch.equal(y_ref[oob_rows], y_init[oob_rows])
+            assert torch.equal(y_sim[oob_rows], y_init[oob_rows])
+        else:
+            assert torch.equal(y_ref[oob_rows], torch.zeros_like(y_ref[oob_rows]))
+            assert torch.equal(y_sim[oob_rows], torch.zeros_like(y_sim[oob_rows]))
+
+
+def test_non_contiguous_and_zero_stride_edge_cases():
+    torch.manual_seed(55)
+    num_loras = 3
+    m, k, r = 6, 64, 16
+    slices = (20, 40)
+    total_n = sum(slices)
+    dtype = torch.bfloat16
+    token_lora_ids = [1, -1, 0, 2, 1, 0]
+
+    # 1. Non-contiguous outer strides on x, y, A, B + strided token_lora_indices
+    x_backing = torch.randn(m * 2, k + 16, dtype=dtype)
+    x_nc = x_backing[::2, :k]
+    assert not x_nc.is_contiguous() and x_nc.stride(1) == 1
+
+    y_backing = torch.randn(m * 2, total_n + 24, dtype=torch.float32)
+    y_nc = y_backing[::2, 4 : 4 + total_n]
+    assert not y_nc.is_contiguous() and y_nc.stride(1) == 1
+
+    a_base, b_base = _make_lora_weights(num_loras, r, k, slices, dtype)
+    # Non-contiguous outer stride on A/B (sliced along rank/N/loras with unit inner stride)
+    a_nc = tuple(torch.cat([a, a], dim=0)[::2] for a in a_base)
+    b_nc = tuple(torch.cat([b, b], dim=0)[::2] for b in b_base)
+    assert all(not a.is_contiguous() and a.stride(3) == 1 for a in a_nc)
+
+    tok_backing = torch.full((m * 2,), 99, dtype=torch.int64)
+    tok_backing[::2] = torch.tensor(token_lora_ids, dtype=torch.int64)
+    tok_strided = tok_backing[::2]
+    assert tok_strided.stride(0) == 2
+
+    ok, reason = LF._validate_fused_inputs(
+        y_nc, x_nc, a_nc, b_nc, slices, 0, tok_strided, LF.DEFAULT_MAX_R
+    )
+    assert ok, reason
+
+    y_init = y_nc.clone()
+    LF._lora_fused_reference(y_nc, x_nc, a_nc, b_nc, 1.0, slices, tok_strided, add_inputs=True)
+    y_exp = _naive_per_token_oracle(y_init, x_nc, a_nc, b_nc, 1.0, slices, token_lora_ids, add_inputs=True)
+    torch.testing.assert_close(y_nc, y_exp, rtol=2e-5, atol=2e-5)
+
+    # 2. Zero-stride broadcast x, A, B, and token_lora_indices (valid!)
+    x_zero_row = torch.randn(1, k, dtype=dtype).expand(m, k)
+    assert x_zero_row.stride(0) == 0 and x_zero_row.stride(1) == 1
+    a_zero = tuple(a[:1].expand(num_loras, 1, r, k) for a in a_base)
+    b_zero = tuple(b[:1].expand(num_loras, 1, b.shape[2], r) for b in b_base)
+    tok_zero = torch.tensor([1], dtype=torch.int32).expand(m)
+    assert tok_zero.stride(0) == 0
+
+    y_zero_test = torch.randn(m, total_n, dtype=dtype)
+    ok, reason = LF._validate_fused_inputs(
+        y_zero_test, x_zero_row, a_zero, b_zero, slices, 0, tok_zero, LF.DEFAULT_MAX_R
+    )
+    assert ok, reason
+    y_z_init = y_zero_test.clone()
+    LF._lora_fused_reference(
+        y_zero_test, x_zero_row, a_zero, b_zero, 1.0, slices, tok_zero, add_inputs=True
+    )
+    y_z_exp = _naive_per_token_oracle(
+        y_z_init, x_zero_row, a_zero, b_zero, 1.0, slices, [1] * m, add_inputs=True
+    )
+    torch.testing.assert_close(y_zero_test, y_z_exp, rtol=2e-3, atol=2e-3)
+
+    # 3. Zero-stride y with M > 1 MUST be rejected (aliased output rows -> data race)
+    y_aliased = torch.randn(1, total_n, dtype=dtype).expand(m, total_n)
+    ok, reason = LF._validate_fused_inputs(
+        y_aliased, x_nc, a_base, b_base, slices, 0, tok_strided, LF.DEFAULT_MAX_R
+    )
+    assert not ok and "zero row stride" in reason
+
+    # 4. Zero-stride y with M == 1 IS valid (single row, no aliasing)
+    y_m1 = torch.randn(1, total_n, dtype=dtype).expand(1, total_n)
+    ok, reason = LF._validate_fused_inputs(
+        y_m1, x_nc[:1], a_base, b_base, slices, 0, tok_zero[:1], LF.DEFAULT_MAX_R
+    )
+    assert ok, reason
+
+    # 5. Non-unit inner stride on y MUST be rejected
+    y_col_major = torch.randn(total_n, m, dtype=dtype).t()
+    ok, reason = LF._validate_fused_inputs(
+        y_col_major, x_nc, a_base, b_base, slices, 0, tok_strided, LF.DEFAULT_MAX_R
+    )
+    assert not ok and "inner stride" in reason
 
 
 def test_offset_start_and_non_unit_scale():
@@ -626,11 +1112,9 @@ def test_offset_start_and_non_unit_scale():
     scale = 2.25
 
     x = torch.randn(m, k, dtype=dtype)
-    y_init = torch.randn(m, total_y_cols, dtype=dtype)
+    y_init = torch.randn(m, total_y_cols, dtype=torch.float32)
     a_stacked, b_stacked = _make_lora_weights(num_loras, max_rank, k, output_slices, dtype)
-    lora_ids, num_toks, start_loc, tok_idx, _ = _build_lora_meta(
-        token_lora_ids, max_loras=num_loras
-    )
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids)
 
     for add_inputs in (True, False):
         y_got = y_init.clone()
@@ -641,10 +1125,7 @@ def test_offset_start_and_non_unit_scale():
             b_stacked,
             scale,
             output_slices,
-            lora_ids,
-            num_toks,
-            start_loc,
-            tok_idx,
+            tok_lora,
             offset_start=offset_start,
             add_inputs=add_inputs,
         )
@@ -659,8 +1140,7 @@ def test_offset_start_and_non_unit_scale():
             offset_start=offset_start,
             add_inputs=add_inputs,
         )
-        assert torch.equal(y_got, y_exp)
-        # Columns outside [offset_start, offset_start + sum(output_slices)) must be untouched
+        torch.testing.assert_close(y_got, y_exp, rtol=2e-5, atol=2e-5)
         assert torch.equal(y_got[:, :offset_start], y_init[:, :offset_start])
         assert torch.equal(
             y_got[:, offset_start + sum(output_slices) :],
@@ -668,10 +1148,11 @@ def test_offset_start_and_non_unit_scale():
         )
 
 
-@pytest.mark.parametrize("use_token_mapping_meta", [True, False])
-def test_wrapped_punica_dispatch_and_fallbacks(
-    monkeypatch, capsys, use_token_mapping_meta
-):
+# ===========================================================================
+# 4. Wrapped PunicaWrapperGPU dispatch, fp32 y support, and fallbacks
+# ===========================================================================
+@pytest.mark.parametrize("meta_layout", ["property", "private_attr", "token_mapping_meta"])
+def test_wrapped_punica_dispatch_and_fallbacks(monkeypatch, capsys, meta_layout):
     torch.manual_seed(123)
     monkeypatch.setenv(LF.GATE_ENV, "1")
     monkeypatch.setenv(LF.MAX_M_ENV, "16")
@@ -680,11 +1161,10 @@ def test_wrapped_punica_dispatch_and_fallbacks(
 
     orig_calls: list[dict[str, Any]] = []
     mod = _make_mock_punica_module(
-        use_token_mapping_meta=use_token_mapping_meta,
+        meta_layout=meta_layout,
         record_orig_calls=orig_calls,
     )
     assert LF.apply(mod) is True
-    # Idempotent re-apply
     wrapped_fn = mod.PunicaWrapperGPU.add_lora_linear
     assert LF.apply(mod) is True
     assert mod.PunicaWrapperGPU.add_lora_linear is wrapped_fn
@@ -696,9 +1176,9 @@ def test_wrapped_punica_dispatch_and_fallbacks(
     total_n = sum(slices)
     a_ok, b_ok = _make_lora_weights(num_loras, 16, k, slices, dtype)
 
-    # --- Case A: M <= max_m (12 <= 16) -> handled by fused path (orig NOT called) ---
+    # --- Case A: M <= max_m (12 <= 16), bf16 y -> handled by 2-stage path ---
     tok_lids = [0, -1, 2, 1, 0, -1, 2, 0, 1, -1, 2, 1]
-    meta = _build_lora_meta(tok_lids, max_loras=num_loras)
+    meta = _make_token_lora_tensor(tok_lids, pad_len=32)
     punica = mod.PunicaWrapperGPU(meta)
 
     x = torch.randn(len(tok_lids), k, dtype=dtype)
@@ -707,7 +1187,15 @@ def test_wrapped_punica_dispatch_and_fallbacks(
     punica.add_lora_linear(y_got, x, a_ok, b_ok, 1.5, slices)
     assert len(orig_calls) == 0
     y_exp = _naive_per_token_oracle(y_init, x, a_ok, b_ok, 1.5, slices, tok_lids)
-    assert torch.equal(y_got, y_exp)
+    torch.testing.assert_close(y_got, y_exp, rtol=2e-3, atol=2e-3)
+
+    # --- Case A2: y.dtype == torch.float32 with x=bf16 -> NO fallback! ---
+    y_fp32_init = torch.randn(len(tok_lids), total_n, dtype=torch.float32)
+    y_fp32 = y_fp32_init.clone()
+    punica.add_lora_linear(y_fp32, x, a_ok, b_ok, 1.5, slices)
+    assert len(orig_calls) == 0
+    y_fp32_exp = _naive_per_token_oracle(y_fp32_init, x, a_ok, b_ok, 1.5, slices, tok_lids)
+    torch.testing.assert_close(y_fp32, y_fp32_exp, rtol=2e-5, atol=2e-5)
 
     # --- Case B: M <= max_m with add_inputs=False -> zeroes -1 rows ---
     y_dirty = torch.full((len(tok_lids), total_n), 7.0, dtype=dtype)
@@ -723,11 +1211,10 @@ def test_wrapped_punica_dispatch_and_fallbacks(
         tok_lids,
         add_inputs=False,
     )
-    assert torch.equal(y_dirty, y_exp_no_add)
+    torch.testing.assert_close(y_dirty, y_exp_no_add, rtol=2e-3, atol=2e-3)
 
     # --- Case C: no_lora_flag_cpu=True -> fast no-op (add_inputs=True) / zero (False) ---
-    all_neg_meta = _build_lora_meta([-1] * 8, max_loras=num_loras)
-    punica_nolora = mod.PunicaWrapperGPU(all_neg_meta)
+    punica_nolora = mod.PunicaWrapperGPU(_make_token_lora_tensor([-1] * 8))
     x8 = torch.randn(8, k, dtype=dtype)
     y8_init = torch.randn(8, total_n, dtype=dtype)
     y8 = y8_init.clone()
@@ -747,9 +1234,9 @@ def test_wrapped_punica_dispatch_and_fallbacks(
     assert len(orig_calls) == 0
 
     # --- Case E: M > max_m (20 > 16) -> delegates cleanly to orig (no fallback log) ---
-    capsys.readouterr()  # clear previous stderr
+    capsys.readouterr()
     tok_lids_big = [i % num_loras for i in range(20)]
-    punica_big = mod.PunicaWrapperGPU(_build_lora_meta(tok_lids_big, max_loras=num_loras))
+    punica_big = mod.PunicaWrapperGPU(_make_token_lora_tensor(tok_lids_big))
     x_big = torch.randn(20, k, dtype=dtype)
     y_big_init = torch.randn(20, total_n, dtype=dtype)
     y_big = y_big_init.clone()
@@ -757,9 +1244,11 @@ def test_wrapped_punica_dispatch_and_fallbacks(
     assert len(orig_calls) == 1
     assert orig_calls[-1]["m"] == 20
     assert "fallback" not in capsys.readouterr().err
-    assert torch.equal(
+    torch.testing.assert_close(
         y_big,
         _naive_per_token_oracle(y_big_init, x_big, a_ok, b_ok, 1.0, slices, tok_lids_big),
+        rtol=2e-3,
+        atol=2e-3,
     )
 
     # --- Case F: R > max_r (40 > 32) at M <= max_m -> logs ONCE and delegates ---
@@ -770,11 +1259,9 @@ def test_wrapped_punica_dispatch_and_fallbacks(
     err1 = capsys.readouterr().err
     assert "fallback to original add_lora_linear" in err1
 
-    # Second unexpected fallback (fp32 dtype) delegates silently (logged once)
+    # Second unexpected fallback (fp32 x dtype) delegates silently (logged once)
     a_f32, b_f32 = _make_lora_weights(num_loras, 16, k, slices, torch.float32)
-    punica.add_lora_linear(
-        y_init.float(), x.float(), a_f32, b_f32, 1.0, slices
-    )
+    punica.add_lora_linear(y_init.float(), x.float(), a_f32, b_f32, 1.0, slices)
     assert len(orig_calls) == 3
     assert "fallback" not in capsys.readouterr().err
 
@@ -818,7 +1305,7 @@ def test_wrapped_punica_dispatch_and_fallbacks(
 
 
 # ===========================================================================
-# 4. Post-import hook installation, firing on import, and idempotency
+# 5. Post-import hook installation, firing on import, and idempotency
 # ===========================================================================
 def test_install_post_import_hook_off_is_inert():
     before = list(sys.meta_path)
@@ -837,7 +1324,6 @@ def test_install_post_import_hook_already_imported_is_idempotent(monkeypatch):
     wrapped = mod.PunicaWrapperGPU.add_lora_linear
     assert getattr(mod.PunicaWrapperGPU, "_suffix_sm120_lora_fused_patched", False) is True
 
-    # Calling again is idempotent and does not double-wrap
     assert LF.install_post_import_hook() is True
     assert mod.PunicaWrapperGPU.add_lora_linear is wrapped
 
@@ -846,9 +1332,7 @@ def test_install_post_import_hook_fires_on_deferred_import(monkeypatch):
     monkeypatch.setenv(LF.GATE_ENV, "1")
     monkeypatch.setattr(LF, "_device_capability", lambda: (12, 0))
 
-    # Ensure target module is not loaded yet
     monkeypatch.delitem(sys.modules, LF.TARGET_MODULE, raising=False)
-    # Register synthetic parent packages + a dummy finder for the mock module
     dummy_target = "vllm.lora.punica_wrapper.punica_gpu"
     pkg_vllm = types.ModuleType("vllm")
     pkg_vllm.__path__ = []
@@ -877,7 +1361,6 @@ def test_install_post_import_hook_fires_on_deferred_import(monkeypatch):
 
     sys.meta_path.append(_MockFinder())
 
-    # Arm hook twice -> only ONE _PostImportFinder inserted at index 0
     assert LF.install_post_import_hook() is True
     assert LF.install_post_import_hook() is True
     finders = [
@@ -888,7 +1371,6 @@ def test_install_post_import_hook_fires_on_deferred_import(monkeypatch):
     assert len(finders) == 1
     assert sys.meta_path[0] is finders[0]
 
-    # Importing the target module triggers apply() and removes the one-shot finder
     imported = importlib.import_module(dummy_target)
     assert getattr(imported.PunicaWrapperGPU, "_suffix_sm120_lora_fused_patched", False) is True
     assert not any(

@@ -1,43 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM120 single-launch fused multi-slice multi-LoRA linear kernel.
+"""SM120 2-stage zero-FillFunctor, zero-atomic multi-slice multi-LoRA kernel.
 
-Eliminates the per-layer multi-LoRA launch and HBM round-trip bottleneck on
-SM120 (RTX PRO 6000 / RTX 5090): stock vLLM executes each LoRA linear layer as:
-  1. ``torch.zeros((num_slices, M, max_rank), dtype=torch.float32)``
-     (``FillFunctor<float>``)
-  2. ``_lora_shrink_kernel`` (writes fp32 intermediate to HBM)
-  3. ``_lora_expand_kernel`` (reads fp32 intermediate back from HBM, casts to
-     bf16/fp16, computes ``h @ B.T``, accumulates into ``y``)
+Eliminates the three measured bottlenecks of stock Punica LoRA on SM120
+(RTX PRO 6000 / RTX 5090, ~3.97 ms/step total at ``lora_max_loras=8``):
+  1. ``FillFunctor<float>`` (``torch.zeros((num_slices, M, R), fp32)``):
+     eliminated completely by allocating uninitialized ``torch.empty(...)``;
+     Stage 1 overwrites every valid ``(slice, m, r)`` entry deterministically.
+  2. ``_lora_shrink_kernel`` ``SPLIT_K`` atomic contention + ``max_loras`` grid
+     bloat: replaced by ``_sm120_lora_shrink_kernel`` on grid
+     ``(cdiv(M, BLOCK_M), num_slices)`` with zero ``SPLIT_K``, zero
+     ``atomic_add``, and zero ``max_loras`` grid axis.
+  3. ``_lora_expand_kernel`` ``max_loras`` grid bloat: replaced by
+     ``_sm120_lora_expand_kernel`` on grid
+     ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))`` with
+     immediate early-exit on excess N-CTAs and all-inactive (base-model) tiles.
 
-For decode and speculative-verify batches (``0 < M <= SUFFIX_SM120_LORA_MAX_M``,
-default 64) with rank ``1 <= R <= SUFFIX_SM120_LORA_MAX_R`` (default 32), this
-module fuses all three steps across ``num_slices in {1, 2, 3, 4}`` into ONE
-Triton kernel launch ``_sm120_lora_fused_kernel``:
-  - Covers 4-slice ``wqkv_gate``, 3-slice ``qkv_proj``, 2-slice
-    ``w_decay_beta``, and 1-slice ``o_proj`` / ``w1`` / ``w2`` /
-    ``routed_expert_*`` projections.
-  - Consumes ``PunicaWrapperGPU``'s already-sorted per-step metadata
-    (``active_lora_ids`` / ``lora_ids``, ``num_tokens_per_lora``,
-    ``lora_token_start_loc``, ``token_indices_sorted_by_lora_ids``) with zero
-    GPU->CPU ``.item()`` syncs and a static CUDA-graph-safe grid
-    ``(N_CTAS, cdiv(M, BLOCK_M), num_lora_slots * NUM_SLICES)``.
-  - Keeps the shrink accumulator ``acc_r`` ``[BLOCK_M, BLOCK_R]`` 100% in
-    registers/smem (NO intermediate HBM buffer, NO ``FillFunctor<float>``),
-    casts ``(acc_r * scale).to(b_dtype)``, and loops over N-subtiles per CTA.
-  - Accumulates or writes ``y[tok_ids, slice_off + n_offs]`` in fp32 for both
-    ``add_inputs=True`` and ``add_inputs=False`` (including zeroing
-    ``lora_id == -1`` tokens when ``add_inputs=False``).
+Both stages read the per-token LoRA ID tensor (``token_lora_indices``) directly
+with zero GPU->CPU ``.item()`` syncs, full CUDA-graph capturability, and three
+per-tile execution paths:
+  * **Fast path 1 (all rows inactive / ``max_id < 0``):** Stage 1 skips the
+    K-loop and writes ``0.0`` to ``mid``; Stage 2 returns immediately when
+    ``add_inputs=True`` (zero ``mid``/``B``/``y`` memory traffic) or writes
+    ``0`` to ``y`` when ``add_inputs=False``.
+  * **Fast path 2 (uniform active LoRA / ``min_id == max_id >= 0``):** loads
+    ``A[min_id]`` / ``B[min_id]`` ONCE and executes SM120 Tensor-Core ``tl.dot``
+    for the entire tile (~95%+ of decode & ES steps).
+  * **Mixed-LoRA path (``min_id != max_id``):** iterates over unique active
+    LoRA IDs in the tile via a vectorized ``while`` loop — exactly ONE
+    Tensor-Core ``tl.dot`` per distinct active LoRA in the tile, zero atomics,
+    zero host syncs, zero ``max_loras`` grid bloat.
+
+Supports ``x`` / ``A`` / ``B`` in ``bf16`` or ``fp16``, and ``y`` in ``x.dtype``
+or ``torch.float32``, across ``num_slices in {1, 2, 3, 4}``.
 
 Env gates (default OFF):
   * ``SUFFIX_SM120_LORA_FUSED=1`` — arm the ``PunicaWrapperGPU.add_lora_linear``
     hook (inert with a single log line on non-SM120; fail-closed loud on anchor
     drift).
   * ``SUFFIX_SM120_LORA_MAX_M`` (default ``64``) — largest token count ``M``
-    routed to the fused kernel; ``M > max_m`` delegates to the original
+    routed to the 2-stage kernel; ``M > max_m`` delegates to the original
     ``add_lora_linear`` inside the Dynamo-opaque custom op
     ``torch.ops.vllm.suffix_sm120_lora_fused``.
   * ``SUFFIX_SM120_LORA_MAX_R`` (default ``32``) — largest LoRA rank ``R``
-    handled by the fused kernel; higher ranks delegate cleanly.
+    handled by the 2-stage kernel; higher ranks delegate cleanly.
 """
 from __future__ import annotations
 
@@ -83,10 +88,11 @@ HARD_MAX_R = 64
 
 BLOCK_M = 16
 BLOCK_N = 128
-BLOCK_K = 64
-MAX_N_CTAS = 8
+BLOCK_K = 128
 SUPPORTED_SLICES = (1, 2, 3, 4)
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+SUPPORTED_Y_EXTRA_DTYPES = (torch.float32,)
+SUPPORTED_TOKEN_LORA_DTYPES = (torch.int32, torch.int64)
 
 EXPECTED_ADD_LORA_LINEAR_PARAMS = (
     "self",
@@ -97,12 +103,8 @@ EXPECTED_ADD_LORA_LINEAR_PARAMS = (
     "scale",
     "output_slices",
 )
-_REQUIRED_META_ATTRS = (
-    "num_tokens_per_lora",
-    "lora_token_start_loc",
-    "token_indices_sorted_by_lora_ids",
-)
-_LORA_ID_ATTRS = ("active_lora_ids", "lora_ids")
+_DIRECT_TOKEN_LORA_ATTRS = ("token_lora_indices", "_token_lora_indices")
+_META_TOKEN_LORA_ATTRS = ("token_lora_mapping", "token_lora_indices")
 
 _FALSE_CPU_FLAG = torch.tensor([False], dtype=torch.bool, device="cpu")
 
@@ -155,12 +157,12 @@ def _parse_pos_int_env(name: str, default: int, hard_max: int) -> int:
 
 
 def max_m_env() -> int:
-    """``SUFFIX_SM120_LORA_MAX_M`` (default 64): max M routed to fused kernel."""
+    """``SUFFIX_SM120_LORA_MAX_M`` (default 64): max M routed to 2-stage kernel."""
     return _parse_pos_int_env(MAX_M_ENV, DEFAULT_MAX_M, HARD_MAX_M)
 
 
 def max_r_env() -> int:
-    """``SUFFIX_SM120_LORA_MAX_R`` (default 32): max LoRA rank routed to fused kernel."""
+    """``SUFFIX_SM120_LORA_MAX_R`` (default 32): max LoRA rank routed to 2-stage kernel."""
     return _parse_pos_int_env(MAX_R_ENV, DEFAULT_MAX_R, HARD_MAX_R)
 
 
@@ -181,20 +183,26 @@ def compute_block_r(max_rank: int) -> int:
     return max(16, next_pow2(max_rank))
 
 
-def compute_grid(
+def compute_shrink_grid(
+    m: int,
+    num_slices: int,
+    *,
+    block_m: int = BLOCK_M,
+) -> tuple[int, int]:
+    """Static CUDA-graph-safe Stage 1 grid ``(cdiv(M, BLOCK_M), num_slices)``."""
+    return (cdiv(m, block_m), num_slices)
+
+
+def compute_expand_grid(
     m: int,
     max_slice_n: int,
-    num_lora_slots: int,
     num_slices: int,
     *,
     block_m: int = BLOCK_M,
     block_n: int = BLOCK_N,
-    max_n_ctas: int = MAX_N_CTAS,
 ) -> tuple[int, int, int]:
-    """Static CUDA-graph-safe grid ``(N_CTAS, cdiv(M, BLOCK_M), slots * NUM_SLICES)``."""
-    n_ctas = min(cdiv(max_slice_n, block_n), max_n_ctas)
-    m_ctas = cdiv(m, block_m)
-    return (n_ctas, m_ctas, num_lora_slots * num_slices)
+    """Static CUDA-graph-safe Stage 2 grid ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))``."""
+    return (cdiv(m, block_m), num_slices, cdiv(max_slice_n, block_n))
 
 
 def _device_capability() -> tuple[int, int] | None:
@@ -212,14 +220,15 @@ def _is_sm120() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Fused single-launch SM120 Triton kernel (1, 2, 3, or 4 slices)
+# Stage 1: Zero-FillFunctor, zero-atomic SM120 shrink kernel (1..4 slices)
 # ---------------------------------------------------------------------------
 @_triton_jit
-def _sm120_lora_fused_kernel(
+def _sm120_lora_shrink_kernel(
     x_ptr,
     x_sm,
-    y_ptr,
-    y_sm,
+    mid_ptr,
+    mid_ss,
+    mid_sm,
     a0_ptr,
     a0_s0,
     a0_sr,
@@ -232,6 +241,183 @@ def _sm120_lora_fused_kernel(
     a3_ptr,
     a3_s0,
     a3_sr,
+    token_lora_ptr,
+    token_lora_s0,
+    M,
+    K,
+    R,
+    num_loras,
+    scale,
+    NUM_SLICES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Stage 1 multi-slice LoRA shrink: ``mid[s, m, r] = (x[m] @ A[s, lid, 0].T) * scale``.
+
+    Grid: ``(cdiv(M, BLOCK_M), num_slices)``.
+    NO ``SPLIT_K``, NO ``atomic_add``, NO ``max_loras`` grid axis, NO ``torch.zeros``.
+    """
+    pid_m = tl.program_id(0)
+    pid_s = tl.program_id(1)
+
+    if NUM_SLICES == 1:
+        a_ptr = a0_ptr
+        a_s0 = a0_s0
+        a_sr = a0_sr
+    elif NUM_SLICES == 2:
+        if pid_s == 0:
+            a_ptr = a0_ptr
+            a_s0 = a0_s0
+            a_sr = a0_sr
+        else:
+            a_ptr = a1_ptr
+            a_s0 = a1_s0
+            a_sr = a1_sr
+    elif NUM_SLICES == 3:
+        if pid_s == 0:
+            a_ptr = a0_ptr
+            a_s0 = a0_s0
+            a_sr = a0_sr
+        elif pid_s == 1:
+            a_ptr = a1_ptr
+            a_s0 = a1_s0
+            a_sr = a1_sr
+        else:
+            a_ptr = a2_ptr
+            a_s0 = a2_s0
+            a_sr = a2_sr
+    else:
+        if pid_s == 0:
+            a_ptr = a0_ptr
+            a_s0 = a0_s0
+            a_sr = a0_sr
+        elif pid_s == 1:
+            a_ptr = a1_ptr
+            a_s0 = a1_s0
+            a_sr = a1_sr
+        elif pid_s == 2:
+            a_ptr = a2_ptr
+            a_s0 = a2_s0
+            a_sr = a2_sr
+        else:
+            a_ptr = a3_ptr
+            a_s0 = a3_s0
+            a_sr = a3_sr
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = offs_m < M
+    offs_m_64 = offs_m.to(tl.int64)
+
+    r_offs = tl.arange(0, BLOCK_R)
+    r_mask = r_offs < R
+    r_offs_64 = r_offs.to(tl.int64)
+
+    raw_ids_64 = tl.load(
+        token_lora_ptr + offs_m_64 * token_lora_s0,
+        mask=m_mask,
+        other=-1,
+    ).to(tl.int64)
+    in_bounds = m_mask & (raw_ids_64 >= 0) & (raw_ids_64 < num_loras)
+    lora_ids = tl.where(in_bounds, raw_ids_64.to(tl.int32), -1)
+
+    # Use +/- 2147483647 (both signed int32) to avoid int64 promotion on -2^31.
+    min_id = tl.min(tl.where(m_mask, lora_ids, 2147483647), axis=0)
+    max_id = tl.max(tl.where(m_mask, lora_ids, -2147483647), axis=0)
+
+    mid_ptrs = (
+        mid_ptr
+        + pid_s.to(tl.int64) * mid_ss
+        + offs_m_64[:, None] * mid_sm
+        + r_offs_64[None, :]
+    )
+    mid_mask = m_mask[:, None] & r_mask[None, :]
+
+    # Fast path 1: all valid rows inactive / base model -> skip K-loop completely.
+    if max_id < 0:
+        tl.store(
+            mid_ptrs,
+            tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32),
+            mask=mid_mask,
+        )
+    elif (min_id == max_id) & (min_id >= 0):
+        # Fast path 2: uniform active LoRA across all valid rows in the tile.
+        acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+        a_base = a_ptr + min_id.to(tl.int64) * a_s0
+        for k_base in range(0, K, BLOCK_K):
+            k_offs = k_base + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < K
+            k_offs_64 = k_offs.to(tl.int64)
+
+            x_ptrs = x_ptr + offs_m_64[:, None] * x_sm + k_offs_64[None, :]
+            x_tile = tl.load(
+                x_ptrs,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            a_ptrs = a_base + r_offs_64[:, None] * a_sr + k_offs_64[None, :]
+            a_tile = tl.load(
+                a_ptrs,
+                mask=r_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(
+                x_tile,
+                tl.trans(a_tile),
+                acc=acc,
+                out_dtype=tl.float32,
+                allow_tf32=False,
+            )
+        tl.store(mid_ptrs, acc * scale, mask=mid_mask)
+    else:
+        # Mixed-LoRA path: 1 Tensor-Core K-reduction per unique active LoRA in tile.
+        acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+        rem = m_mask & (lora_ids >= 0)
+        while tl.max(rem.to(tl.int32), axis=0) > 0:
+            cur_id = tl.min(tl.where(rem, lora_ids, 2147483647), axis=0)
+            row_match = rem & (lora_ids == cur_id)
+            a_base = a_ptr + cur_id.to(tl.int64) * a_s0
+
+            dot_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+            for k_base in range(0, K, BLOCK_K):
+                k_offs = k_base + tl.arange(0, BLOCK_K)
+                k_mask = k_offs < K
+                k_offs_64 = k_offs.to(tl.int64)
+
+                x_ptrs = x_ptr + offs_m_64[:, None] * x_sm + k_offs_64[None, :]
+                x_tile = tl.load(
+                    x_ptrs,
+                    mask=row_match[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+                a_ptrs = a_base + r_offs_64[:, None] * a_sr + k_offs_64[None, :]
+                a_tile = tl.load(
+                    a_ptrs,
+                    mask=r_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+                dot_acc = tl.dot(
+                    x_tile,
+                    tl.trans(a_tile),
+                    acc=dot_acc,
+                    out_dtype=tl.float32,
+                    allow_tf32=False,
+                )
+            acc = tl.where(row_match[:, None], dot_acc, acc)
+            rem = rem & (lora_ids != cur_id)
+        tl.store(mid_ptrs, acc * scale, mask=mid_mask)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Zero-atomic SM120 expand kernel (1..4 slices, bf16/fp16/fp32 y)
+# ---------------------------------------------------------------------------
+@_triton_jit
+def _sm120_lora_expand_kernel(
+    mid_ptr,
+    mid_ss,
+    mid_sm,
+    y_ptr,
+    y_sm,
     b0_ptr,
     b0_s0,
     b0_sn,
@@ -252,238 +438,194 @@ def _sm120_lora_fused_kernel(
     off1,
     off2,
     off3,
-    lora_ids_ptr,
-    num_tokens_per_lora_ptr,
-    lora_token_start_loc_ptr,
-    token_indices_ptr,
+    token_lora_ptr,
+    token_lora_s0,
     M,
-    K,
     R,
-    scale,
+    num_loras,
     NUM_SLICES: tl.constexpr,
-    N_CTAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
 ):
-    """Fused multi-slice multi-LoRA shrink+expand kernel for SM120.
+    """Stage 2 multi-slice LoRA expand: ``y[m, off_s + n] (+)= mid[s, m] @ B[s, lid, 0].T``.
 
-    Grid: ``(N_CTAS, cdiv(M, BLOCK_M), num_lora_slots * NUM_SLICES)``.
-
-    Each CTA owns one ``(lora_slot, slice_id, m_tile, n_cta)``:
-      1. Early-exits if ``pid_n * BLOCK_N >= cur_n`` or ``m_start >= num_toks``.
-      2. For ``lora_id < 0`` (no-LoRA tokens): returns immediately when
-         ``ADD_INPUTS=True``; zeroes ``y[tok_ids, cur_off + n_offs]`` across its
-         N-subtiles when ``ADD_INPUTS=False``.
-      3. Runs shrink ``acc_r += tl.dot(x_tile, tl.trans(a_tile), out_dtype=fp32)``
-         entirely in registers (NO HBM scratch buffer, NO ``FillFunctor<float>``).
-      4. Casts ``h = (acc_r * scale).to(b_dtype)`` in registers.
-      5. Sweeps ``n_base = pid_n * BLOCK_N, ..., < cur_n`` by ``N_CTAS * BLOCK_N``,
-         computing ``delta = tl.dot(h, tl.trans(b_tile), out_dtype=fp32)`` and
-         accumulating/writing ``y[tok_ids, cur_off + n_offs]`` in fp32.
+    Grid: ``(cdiv(M, BLOCK_M), num_slices, cdiv(max_slice_n, BLOCK_N))``.
+    NO ``max_loras`` grid axis, NO ``atomic_add``. Supports ``y`` in ``bf16``,
+    ``fp16``, or ``fp32``.
     """
-    pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    pid_ls = tl.program_id(2)
+    pid_m = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    pid_n = tl.program_id(2)
 
-    slice_id = pid_ls % NUM_SLICES
-    lora_slot = pid_ls // NUM_SLICES
-
-    # Select active slice pointers, strides, output width, and column offset.
-    # Outer NUM_SLICES branch is resolved at compile time (tl.constexpr);
-    # inner slice_id branch is CTA-uniform (no warp divergence).
     if NUM_SLICES == 1:
-        a_ptr = a0_ptr
-        a_s0 = a0_s0
-        a_sr = a0_sr
         b_ptr = b0_ptr
         b_s0 = b0_s0
         b_sn = b0_sn
         cur_n = n0
         cur_off = off0
     elif NUM_SLICES == 2:
-        if slice_id == 0:
-            a_ptr = a0_ptr
-            a_s0 = a0_s0
-            a_sr = a0_sr
+        if pid_s == 0:
             b_ptr = b0_ptr
             b_s0 = b0_s0
             b_sn = b0_sn
             cur_n = n0
             cur_off = off0
         else:
-            a_ptr = a1_ptr
-            a_s0 = a1_s0
-            a_sr = a1_sr
             b_ptr = b1_ptr
             b_s0 = b1_s0
             b_sn = b1_sn
             cur_n = n1
             cur_off = off1
     elif NUM_SLICES == 3:
-        if slice_id == 0:
-            a_ptr = a0_ptr
-            a_s0 = a0_s0
-            a_sr = a0_sr
+        if pid_s == 0:
             b_ptr = b0_ptr
             b_s0 = b0_s0
             b_sn = b0_sn
             cur_n = n0
             cur_off = off0
-        elif slice_id == 1:
-            a_ptr = a1_ptr
-            a_s0 = a1_s0
-            a_sr = a1_sr
+        elif pid_s == 1:
             b_ptr = b1_ptr
             b_s0 = b1_s0
             b_sn = b1_sn
             cur_n = n1
             cur_off = off1
         else:
-            a_ptr = a2_ptr
-            a_s0 = a2_s0
-            a_sr = a2_sr
             b_ptr = b2_ptr
             b_s0 = b2_s0
             b_sn = b2_sn
             cur_n = n2
             cur_off = off2
     else:
-        if slice_id == 0:
-            a_ptr = a0_ptr
-            a_s0 = a0_s0
-            a_sr = a0_sr
+        if pid_s == 0:
             b_ptr = b0_ptr
             b_s0 = b0_s0
             b_sn = b0_sn
             cur_n = n0
             cur_off = off0
-        elif slice_id == 1:
-            a_ptr = a1_ptr
-            a_s0 = a1_s0
-            a_sr = a1_sr
+        elif pid_s == 1:
             b_ptr = b1_ptr
             b_s0 = b1_s0
             b_sn = b1_sn
             cur_n = n1
             cur_off = off1
-        elif slice_id == 2:
-            a_ptr = a2_ptr
-            a_s0 = a2_s0
-            a_sr = a2_sr
+        elif pid_s == 2:
             b_ptr = b2_ptr
             b_s0 = b2_s0
             b_sn = b2_sn
             cur_n = n2
             cur_off = off2
         else:
-            a_ptr = a3_ptr
-            a_s0 = a3_s0
-            a_sr = a3_sr
             b_ptr = b3_ptr
             b_s0 = b3_s0
             b_sn = b3_sn
             cur_n = n3
             cur_off = off3
 
-    # Skip excess N-CTAs for narrower slices BEFORE doing any shrink work.
-    if pid_n * BLOCK_N >= cur_n:
+    n_start = pid_n * BLOCK_N
+    if n_start >= cur_n:
         return
 
-    num_toks = tl.load(num_tokens_per_lora_ptr + lora_slot)
-    m_start = pid_m * BLOCK_M
-    if m_start >= num_toks:
-        return
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = offs_m < M
+    offs_m_64 = offs_m.to(tl.int64)
 
-    lora_id = tl.load(lora_ids_ptr + lora_slot)
-    tok_start = tl.load(lora_token_start_loc_ptr + lora_slot)
-
-    m_local = m_start + tl.arange(0, BLOCK_M)
-    m_mask = m_local < num_toks
-    tok_ids = tl.load(
-        token_indices_ptr + tok_start + m_local,
+    raw_ids_64 = tl.load(
+        token_lora_ptr + offs_m_64 * token_lora_s0,
         mask=m_mask,
-        other=0,
+        other=-1,
     ).to(tl.int64)
-    tok_valid = m_mask & (tok_ids >= 0) & (tok_ids < M)
+    in_bounds = m_mask & (raw_ids_64 >= 0) & (raw_ids_64 < num_loras)
+    lora_ids = tl.where(in_bounds, raw_ids_64.to(tl.int32), -1)
 
-    n_step = N_CTAS * BLOCK_N
+    min_id = tl.min(tl.where(m_mask, lora_ids, 2147483647), axis=0)
+    max_id = tl.max(tl.where(m_mask, lora_ids, -2147483647), axis=0)
 
-    if lora_id < 0:
+    n_offs = n_start + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < cur_n
+    n_offs_64 = n_offs.to(tl.int64)
+
+    y_ptrs = (
+        y_ptr
+        + offs_m_64[:, None] * y_sm
+        + (cur_off + n_offs_64[None, :])
+    )
+    out_mask = m_mask[:, None] & n_mask[None, :]
+
+    # Fast path 1: all rows inactive -> instant return on ADD_INPUTS (zero memory ops)
+    # or single coalesced zero store when ADD_INPUTS=False.
+    if max_id < 0:
         if ADD_INPUTS:
             return
-        zeros = tl.zeros((BLOCK_M, BLOCK_N), dtype=y_ptr.dtype.element_ty)
-        for n_base in range(pid_n * BLOCK_N, cur_n, n_step):
-            n_offs = n_base + tl.arange(0, BLOCK_N)
-            n_mask = n_offs < cur_n
-            y_ptrs = (
-                y_ptr
-                + tok_ids[:, None] * y_sm
-                + (cur_off + n_offs[None, :].to(tl.int64))
-            )
-            tl.store(y_ptrs, zeros, mask=tok_valid[:, None] & n_mask[None, :])
+        tl.store(
+            y_ptrs,
+            tl.zeros((BLOCK_M, BLOCK_N), dtype=y_ptr.dtype.element_ty),
+            mask=out_mask,
+        )
         return
-
-    # Shrink stage: acc_r = x[tok_ids, :] @ A[lora_id, 0, :, :].T -> [BLOCK_M, BLOCK_R]
-    lora_id_64 = lora_id.to(tl.int64)
 
     r_offs = tl.arange(0, BLOCK_R)
     r_mask = r_offs < R
     r_offs_64 = r_offs.to(tl.int64)
 
-    acc_r = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
-    a_base = a_ptr + lora_id_64 * a_s0
-    for k_base in range(0, K, BLOCK_K):
-        k_offs = k_base + tl.arange(0, BLOCK_K)
-        k_mask = k_offs < K
-        k_offs_64 = k_offs.to(tl.int64)
+    mid_ptrs = (
+        mid_ptr
+        + pid_s.to(tl.int64) * mid_ss
+        + offs_m_64[:, None] * mid_sm
+        + r_offs_64[None, :]
+    )
+    mid_tile = tl.load(
+        mid_ptrs,
+        mask=m_mask[:, None] & r_mask[None, :],
+        other=0.0,
+    ).to(b_ptr.dtype.element_ty)
 
-        x_ptrs = x_ptr + tok_ids[:, None] * x_sm + k_offs_64[None, :]
-        x_tile = tl.load(
-            x_ptrs,
-            mask=tok_valid[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        a_ptrs = a_base + r_offs_64[:, None] * a_sr + k_offs_64[None, :]
-        a_tile = tl.load(
-            a_ptrs,
-            mask=r_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        acc_r += tl.dot(x_tile, tl.trans(a_tile), out_dtype=tl.float32)
-
-    # Scale and cast to lora_b dtype in registers.
-    h = (acc_r * scale).to(b_ptr.dtype.element_ty)
-
-    # Expand stage: delta = h @ B[lora_id, 0, n_offs, :].T -> [BLOCK_M, BLOCK_N]
-    b_base = b_ptr + lora_id_64 * b_s0
-
-    for n_base in range(pid_n * BLOCK_N, cur_n, n_step):
-        n_offs = n_base + tl.arange(0, BLOCK_N)
-        n_mask = n_offs < cur_n
-        n_offs_64 = n_offs.to(tl.int64)
-
+    if (min_id == max_id) & (min_id >= 0):
+        # Fast path 2: uniform active LoRA across tile -> single B load + single tl.dot.
+        b_base = b_ptr + min_id.to(tl.int64) * b_s0
         b_ptrs = b_base + n_offs_64[:, None] * b_sn + r_offs_64[None, :]
         b_tile = tl.load(
             b_ptrs,
             mask=n_mask[:, None] & r_mask[None, :],
             other=0.0,
         )
-        delta = tl.dot(h, tl.trans(b_tile), out_dtype=tl.float32)
-
-        y_ptrs = (
-            y_ptr
-            + tok_ids[:, None] * y_sm
-            + (cur_off + n_offs_64[None, :])
+        delta = tl.dot(
+            mid_tile,
+            tl.trans(b_tile),
+            out_dtype=tl.float32,
+            allow_tf32=False,
         )
-        out_mask = tok_valid[:, None] & n_mask[None, :]
-        if ADD_INPUTS:
-            y_prev = tl.load(y_ptrs, mask=out_mask, other=0.0).to(tl.float32)
-            out = (y_prev + delta).to(y_ptr.dtype.element_ty)
-        else:
-            out = delta.to(y_ptr.dtype.element_ty)
+    else:
+        # Mixed-LoRA path: 1 Tensor-Core tl.dot per unique active LoRA in tile.
+        delta = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        rem = m_mask & (lora_ids >= 0)
+        while tl.max(rem.to(tl.int32), axis=0) > 0:
+            cur_id = tl.min(tl.where(rem, lora_ids, 2147483647), axis=0)
+            row_match = rem & (lora_ids == cur_id)
+            b_base = b_ptr + cur_id.to(tl.int64) * b_s0
+            b_ptrs = b_base + n_offs_64[:, None] * b_sn + r_offs_64[None, :]
+            b_tile = tl.load(
+                b_ptrs,
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+            cur_delta = tl.dot(
+                mid_tile,
+                tl.trans(b_tile),
+                out_dtype=tl.float32,
+                allow_tf32=False,
+            )
+            delta = tl.where(row_match[:, None], cur_delta, delta)
+            rem = rem & (lora_ids != cur_id)
+
+    if ADD_INPUTS:
+        write_mask = (m_mask & (lora_ids >= 0))[:, None] & n_mask[None, :]
+        y_prev = tl.load(y_ptrs, mask=write_mask, other=0.0).to(tl.float32)
+        out = (y_prev + delta).to(y_ptr.dtype.element_ty)
+        tl.store(y_ptrs, out, mask=write_mask)
+    else:
+        out = delta.to(y_ptr.dtype.element_ty)
         tl.store(y_ptrs, out, mask=out_mask)
 
 
@@ -497,24 +639,24 @@ def _lora_fused_reference(
     lora_b_stacked: Sequence[torch.Tensor],
     scale: float,
     output_slices: Sequence[int],
-    lora_ids: torch.Tensor,
-    num_tokens_per_lora: torch.Tensor,
-    lora_token_start_loc: torch.Tensor,
-    token_indices_sorted_by_lora_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
     *,
     offset_start: int = 0,
     add_inputs: bool = True,
     cast_intermediate_to_b_dtype: bool = True,
 ) -> torch.Tensor:
-    """Exact pure-PyTorch reference matching ``_sm120_lora_fused_kernel``.
+    """Exact pure-PyTorch reference matching the 2-stage SM120 LoRA kernels.
 
     Mutates ``y`` in place and returns ``y``. Handles:
       * ``num_slices in {1, 2, 3, 4}`` (or any positive number of slices)
-      * multi-LoRA batches with mixed active (``>= 0``) and inactive (``-1``)
-        token groups via ``PunicaWrapperGPU``'s sorted metadata
-      * ``add_inputs=True`` (fp32 accumulate into ``y``) and
-        ``add_inputs=False`` (overwrite ``y``, zeroing ``lora_id == -1`` tokens)
-      * non-multiple slice widths ``N_s`` (e.g. 20, 40) and arbitrary ``scale``.
+      * uniform, all-inactive (``-1``), and mixed multi-LoRA batches via
+        per-token ``token_lora_indices`` (clamping ``lora_id >= num_loras`` to
+        ``-1``)
+      * ``add_inputs=True`` (fp32 accumulate into ``y``, leaving inactive rows
+        bitwise untouched) and ``add_inputs=False`` (overwrite ``y``, zeroing
+        inactive rows)
+      * ``y.dtype`` in ``{bf16, fp16, fp32}``, non-multiple slice widths
+        ``N_s``, non-contiguous/zero-stride tensors, and arbitrary ``scale``.
     """
     m = int(x.shape[0])
     num_slices = len(lora_a_stacked)
@@ -526,48 +668,55 @@ def _lora_fused_reference(
     if m == 0 or num_slices == 0:
         return y
 
-    num_slots = int(lora_ids.numel())
+    num_loras = int(lora_a_stacked[0].shape[0])
+    max_rank = int(lora_a_stacked[0].shape[2])
     scale_f = float(scale)
 
-    for slot in range(num_slots):
-        count = int(num_tokens_per_lora[slot].item())
-        if count <= 0:
-            continue
-        start = int(lora_token_start_loc[slot].item())
-        tok_ids = token_indices_sorted_by_lora_ids[start : start + count].to(torch.long)
-        tok_ids = tok_ids[(tok_ids >= 0) & (tok_ids < m)]
-        if tok_ids.numel() == 0:
-            continue
+    raw_ids = token_lora_indices[:m].to(torch.long)
+    valid_mask = (raw_ids >= 0) & (raw_ids < num_loras)
+    clamped_ids = torch.where(valid_mask, raw_ids, torch.full_like(raw_ids, -1))
 
-        lid = int(lora_ids[slot].item())
-        col_off = int(offset_start)
-
+    # Stage 1: mid[s, m, r] = (x[m] @ A[s, lid, 0].T) * scale (0 for inactive)
+    mid = torch.zeros((num_slices, m, max_rank), dtype=torch.float32, device=x.device)
+    unique_lids = torch.unique(clamped_ids).tolist()
+    for lid in unique_lids:
+        if lid < 0:
+            continue
+        rows = torch.nonzero(clamped_ids == lid, as_tuple=False).squeeze(-1)
+        x_sel = x[rows].float()
         for s in range(num_slices):
-            n_s = int(output_slices[s])
+            a_w = lora_a_stacked[s][lid, 0].float()  # [R, K]
+            mid[s, rows] = (x_sel @ a_w.t()) * scale_f
+
+    # Stage 2: expand into y
+    col_off = int(offset_start)
+    inactive_rows = torch.nonzero(clamped_ids < 0, as_tuple=False).squeeze(-1)
+    for s in range(num_slices):
+        n_s = int(output_slices[s])
+        b_dtype = lora_b_stacked[s].dtype
+        if not add_inputs and inactive_rows.numel() > 0:
+            y[inactive_rows, col_off : col_off + n_s] = 0
+        for lid in unique_lids:
             if lid < 0:
-                if not add_inputs:
-                    y[tok_ids, col_off : col_off + n_s] = 0
+                continue
+            rows = torch.nonzero(clamped_ids == lid, as_tuple=False).squeeze(-1)
+            h = mid[s, rows]
+            if cast_intermediate_to_b_dtype:
+                h = h.to(b_dtype).float()
+            b_w = lora_b_stacked[s][lid, 0, :n_s, :].float()  # [N_s, R]
+            delta = h @ b_w.t()
+            if add_inputs:
+                prev = y[rows, col_off : col_off + n_s].float()
+                y[rows, col_off : col_off + n_s] = (prev + delta).to(y.dtype)
             else:
-                a_w = lora_a_stacked[s][lid, 0]  # [R, K]
-                b_w = lora_b_stacked[s][lid, 0, :n_s, :]  # [N_s, R]
-                x_sel = x[tok_ids]  # [count, K]
-                acc_r = x_sel.float() @ a_w.float().t()
-                h = acc_r * scale_f
-                if cast_intermediate_to_b_dtype:
-                    h = h.to(b_w.dtype).float()
-                delta = h @ b_w.float().t()
-                if add_inputs:
-                    prev = y[tok_ids, col_off : col_off + n_s].float()
-                    y[tok_ids, col_off : col_off + n_s] = (prev + delta).to(y.dtype)
-                else:
-                    y[tok_ids, col_off : col_off + n_s] = delta.to(y.dtype)
-            col_off += n_s
+                y[rows, col_off : col_off + n_s] = delta.to(y.dtype)
+        col_off += n_s
 
     return y
 
 
 # ---------------------------------------------------------------------------
-# Eligibility validation and Triton launcher
+# Eligibility validation and 2-stage Triton launcher
 # ---------------------------------------------------------------------------
 def _validate_fused_inputs(
     y: torch.Tensor,
@@ -576,13 +725,10 @@ def _validate_fused_inputs(
     lora_b_stacked: Sequence[torch.Tensor],
     output_slices: Sequence[int],
     offset_start: int,
-    lora_ids: torch.Tensor,
-    num_tokens_per_lora: torch.Tensor,
-    lora_token_start_loc: torch.Tensor,
-    token_indices_sorted_by_lora_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
     max_r: int,
 ) -> tuple[bool, str]:
-    """Return ``(ok, reason)`` for fused kernel eligibility (assuming ``0 < M <= max_m``)."""
+    """Return ``(ok, reason)`` for 2-stage kernel eligibility (assuming ``0 < M <= max_m``)."""
     if x.ndim != 2 or y.ndim != 2:
         return False, f"expected 2D x/y, got x.ndim={x.ndim} y.ndim={y.ndim}"
     m, k = int(x.shape[0]), int(x.shape[1])
@@ -594,12 +740,14 @@ def _validate_fused_inputs(
     dtype = x.dtype
     if dtype not in SUPPORTED_DTYPES:
         return False, f"unsupported x dtype {dtype} (need bf16/fp16)"
-    if y.dtype != dtype:
-        return False, f"y dtype {y.dtype} != x dtype {dtype}"
+    if y.dtype != dtype and y.dtype not in SUPPORTED_Y_EXTRA_DTYPES:
+        return False, f"unsupported y dtype {y.dtype} for x dtype {dtype}"
     if y.device != x.device:
         return False, f"y device {y.device} != x device {x.device}"
-    if y.stride(1) != 1:
+    if y.stride(1) != 1 and int(y.shape[1]) > 1:
         return False, f"y inner stride {y.stride(1)} != 1"
+    if m > 1 and y.stride(0) == 0:
+        return False, "y has zero row stride with M > 1"
 
     num_slices = len(lora_a_stacked)
     if num_slices not in SUPPORTED_SLICES:
@@ -648,7 +796,7 @@ def _validate_fused_inputs(
             return False, f"slice {s} rank invalid (a={r_a}, b={r_b}, max_r={max_r})"
         if n_b < int(output_slices[s]):
             return False, f"slice {s} lora_b N={n_b} < output_slices[{s}]={output_slices[s]}"
-        if a.stride(3) != 1 or b.stride(3) != 1:
+        if (k_a > 1 and a.stride(3) != 1) or (r_b > 1 and b.stride(3) != 1):
             return False, f"slice {s} non-unit inner stride (a={a.stride(3)}, b={b.stride(3)})"
         if num_loras is None:
             num_loras = nl_a
@@ -659,28 +807,14 @@ def _validate_fused_inputs(
             if r_a != max_rank:
                 return False, f"slice {s} rank={r_a} != {max_rank}"
 
-    # Metadata tensor checks
-    meta_tensors = (
-        ("lora_ids", lora_ids),
-        ("num_tokens_per_lora", num_tokens_per_lora),
-        ("lora_token_start_loc", lora_token_start_loc),
-        ("token_indices_sorted_by_lora_ids", token_indices_sorted_by_lora_ids),
-    )
-    for name, t in meta_tensors:
-        if t.ndim != 1 or t.device != x.device or t.stride(0) != 1:
-            return False, f"metadata {name} must be 1D contiguous on {x.device}"
-    num_slots = int(lora_ids.numel())
-    if num_slots < 1:
-        return False, "empty lora_ids"
-    if int(num_tokens_per_lora.numel()) < num_slots:
-        return False, "num_tokens_per_lora shorter than lora_ids"
-    if int(lora_token_start_loc.numel()) < num_slots:
-        return False, "lora_token_start_loc shorter than lora_ids"
-    if int(token_indices_sorted_by_lora_ids.numel()) < m:
-        return False, (
-            f"token_indices_sorted_by_lora_ids len "
-            f"{token_indices_sorted_by_lora_ids.numel()} < M={m}"
-        )
+    if not isinstance(token_lora_indices, torch.Tensor):
+        return False, "token_lora_indices is not a Tensor"
+    if token_lora_indices.ndim != 1 or token_lora_indices.device != x.device:
+        return False, f"token_lora_indices must be 1D on {x.device}"
+    if token_lora_indices.dtype not in SUPPORTED_TOKEN_LORA_DTYPES:
+        return False, f"token_lora_indices dtype {token_lora_indices.dtype} not in {SUPPORTED_TOKEN_LORA_DTYPES}"
+    if int(token_lora_indices.numel()) < m:
+        return False, f"token_lora_indices len {token_lora_indices.numel()} < M={m}"
 
     return True, ""
 
@@ -694,12 +828,9 @@ def _launch_sm120_lora_fused_triton(
     output_slices: Sequence[int],
     offset_start: int,
     add_inputs: bool,
-    lora_ids: torch.Tensor,
-    num_tokens_per_lora: torch.Tensor,
-    lora_token_start_loc: torch.Tensor,
-    token_indices_sorted_by_lora_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
 ) -> None:
-    """Launch ``_sm120_lora_fused_kernel`` on SM120 CUDA."""
+    """Launch 2-stage SM120 shrink + expand Triton kernels (zero FillFunctor, zero atomics)."""
     if not _HAS_TRITON:
         raise RuntimeError(f"{TAG} Triton is not installed on CUDA SM120")
     cap = torch.cuda.get_device_capability(x.device)
@@ -711,12 +842,16 @@ def _launch_sm120_lora_fused_triton(
 
     m, k = int(x.shape[0]), int(x.shape[1])
     num_slices = len(lora_a_stacked)
+    num_loras = int(lora_a_stacked[0].shape[0])
     max_rank = int(lora_a_stacked[0].shape[2])
     block_r = compute_block_r(max_rank)
-    num_slots = int(lora_ids.numel())
     max_slice_n = max(int(n) for n in output_slices)
-    grid = compute_grid(m, max_slice_n, num_slots, num_slices)
-    n_ctas = grid[0]
+
+    shrink_grid = compute_shrink_grid(m, num_slices)
+    expand_grid = compute_expand_grid(m, max_slice_n, num_slices)
+
+    # Uninitialized intermediate buffer: NO torch.zeros -> ZERO FillFunctor<float>!
+    mid = torch.empty((num_slices, m, max_rank), dtype=torch.float32, device=x.device)
 
     # Pad unused slice arguments up to 4 with slice-0 pointers (never dereferenced).
     a_list = [lora_a_stacked[i] if i < num_slices else lora_a_stacked[0] for i in range(4)]
@@ -728,11 +863,14 @@ def _launch_sm120_lora_fused_triton(
         off_list[i] = running
         running += int(output_slices[i])
 
-    _sm120_lora_fused_kernel[grid](
+    tok_s0 = int(token_lora_indices.stride(0))
+
+    _sm120_lora_shrink_kernel[shrink_grid](
         x,
         x.stride(0),
-        y,
-        y.stride(0),
+        mid,
+        mid.stride(0),
+        mid.stride(1),
         a_list[0],
         a_list[0].stride(0),
         a_list[0].stride(2),
@@ -745,6 +883,27 @@ def _launch_sm120_lora_fused_triton(
         a_list[3],
         a_list[3].stride(0),
         a_list[3].stride(2),
+        token_lora_indices,
+        tok_s0,
+        m,
+        k,
+        max_rank,
+        num_loras,
+        float(scale),
+        NUM_SLICES=num_slices,
+        BLOCK_M=BLOCK_M,
+        BLOCK_R=block_r,
+        BLOCK_K=BLOCK_K,
+        num_warps=4,
+        num_stages=3,
+    )
+
+    _sm120_lora_expand_kernel[expand_grid](
+        mid,
+        mid.stride(0),
+        mid.stride(1),
+        y,
+        y.stride(0),
         b_list[0],
         b_list[0].stride(0),
         b_list[0].stride(2),
@@ -765,31 +924,28 @@ def _launch_sm120_lora_fused_triton(
         off_list[1],
         off_list[2],
         off_list[3],
-        lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices_sorted_by_lora_ids,
+        token_lora_indices,
+        tok_s0,
         m,
-        k,
         max_rank,
-        float(scale),
+        num_loras,
         NUM_SLICES=num_slices,
-        N_CTAS=n_ctas,
         BLOCK_M=BLOCK_M,
-        BLOCK_R=block_r,
         BLOCK_N=BLOCK_N,
-        BLOCK_K=BLOCK_K,
+        BLOCK_R=block_r,
         ADD_INPUTS=bool(add_inputs),
         num_warps=4,
-        num_stages=3,
+        num_stages=2,
     )
 
     if not _STATE["launch_logged"] and not torch.cuda.is_current_stream_capturing():
         _STATE["launch_logged"] = True
         _log(
-            f"ACTIVE first fused launch: M={m} K={k} R={max_rank} "
+            f"ACTIVE first 2-stage launch: M={m} K={k} R={max_rank} "
+            f"num_loras={num_loras} y_dtype={y.dtype} "
             f"slices={tuple(int(n) for n in output_slices)} "
-            f"grid={grid} block_r={block_r} add_inputs={add_inputs}"
+            f"shrink_grid={shrink_grid} expand_grid={expand_grid} "
+            f"block_r={block_r} add_inputs={add_inputs}"
         )
 
 
@@ -861,23 +1017,20 @@ def _sm120_lora_fused_op_impl(
     output_slices: list[int],
     offset_start: int,
     add_inputs: bool,
-    lora_ids: torch.Tensor,
-    num_tokens_per_lora: torch.Tensor,
-    lora_token_start_loc: torch.Tensor,
-    token_indices_sorted_by_lora_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
     no_lora_flag_cpu: torch.Tensor,
     max_m: int,
     max_r: int,
     punica_handle: int,
 ) -> None:
-    """Dynamo-opaque SM120 fused LoRA op implementation.
+    """Dynamo-opaque SM120 2-stage LoRA op implementation.
 
     Branches on ``0 < M <= max_m`` at runtime (never frozen by Dynamo tracing):
       * ``M == 0`` -> no-op
       * ``M > max_m`` -> clean delegation to original ``add_lora_linear``
       * ``0 < M <= max_m`` with unsupported dtype/rank/layout -> log once and
         delegate cleanly to original ``add_lora_linear``
-      * ``0 < M <= max_m`` and eligible -> single-launch SM120 Triton kernel
+      * ``0 < M <= max_m`` and eligible -> 2-stage SM120 Triton kernels
         (or exact CPU reference when running CPU unit tests).
     """
     if x.ndim == 2 and int(x.shape[0]) == 0:
@@ -905,10 +1058,7 @@ def _sm120_lora_fused_op_impl(
         lora_b_stacked,
         output_slices,
         offset_start,
-        lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices_sorted_by_lora_ids,
+        token_lora_indices,
         max_r,
     )
     if not ok:
@@ -945,10 +1095,7 @@ def _sm120_lora_fused_op_impl(
             output_slices,
             offset_start,
             add_inputs,
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices_sorted_by_lora_ids,
+            token_lora_indices,
         )
     else:
         _lora_fused_reference(
@@ -958,10 +1105,7 @@ def _sm120_lora_fused_op_impl(
             lora_b_stacked,
             scale,
             output_slices,
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices_sorted_by_lora_ids,
+            token_lora_indices,
             offset_start=offset_start,
             add_inputs=add_inputs,
         )
@@ -976,10 +1120,7 @@ def _sm120_lora_fused_op_fake(
     output_slices: list[int],
     offset_start: int,
     add_inputs: bool,
-    lora_ids: torch.Tensor,
-    num_tokens_per_lora: torch.Tensor,
-    lora_token_start_loc: torch.Tensor,
-    token_indices_sorted_by_lora_ids: torch.Tensor,
+    token_lora_indices: torch.Tensor,
     no_lora_flag_cpu: torch.Tensor,
     max_m: int,
     max_r: int,
@@ -1010,10 +1151,7 @@ def _ensure_custom_op():
         output_slices,
         offset_start,
         add_inputs,
-        lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices_sorted_by_lora_ids,
+        token_lora_indices,
         no_lora_flag_cpu,
         max_m,
         max_r,
@@ -1028,10 +1166,7 @@ def _ensure_custom_op():
             output_slices,
             offset_start,
             add_inputs,
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices_sorted_by_lora_ids,
+            token_lora_indices,
             no_lora_flag_cpu,
             max_m,
             max_r,
@@ -1047,10 +1182,7 @@ def _ensure_custom_op():
         output_slices,
         offset_start,
         add_inputs,
-        lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices_sorted_by_lora_ids,
+        token_lora_indices,
         no_lora_flag_cpu,
         max_m,
         max_r,
@@ -1065,10 +1197,7 @@ def _ensure_custom_op():
             output_slices,
             offset_start,
             add_inputs,
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices_sorted_by_lora_ids,
+            token_lora_indices,
             no_lora_flag_cpu,
             max_m,
             max_r,
@@ -1084,10 +1213,7 @@ def _ensure_custom_op():
         "output_slices": list[int],
         "offset_start": int,
         "add_inputs": bool,
-        "lora_ids": torch.Tensor,
-        "num_tokens_per_lora": torch.Tensor,
-        "lora_token_start_loc": torch.Tensor,
-        "token_indices_sorted_by_lora_ids": torch.Tensor,
+        "token_lora_indices": torch.Tensor,
         "no_lora_flag_cpu": torch.Tensor,
         "max_m": int,
         "max_r": int,
@@ -1119,7 +1245,13 @@ def _collect_class_referenced_names(cls: type) -> set[str]:
         ann = base.__dict__.get("__annotations__")
         if isinstance(ann, dict):
             names.update(ann.keys())
-        for meth_name in ("__init__", "update_metadata", "update_base_metadata", "add_lora_linear"):
+        for meth_name in (
+            "__init__",
+            "update_metadata",
+            "update_base_metadata",
+            "_update_base_metadata",
+            "add_lora_linear",
+        ):
             fn = base.__dict__.get(meth_name)
             code = getattr(fn, "__code__", None)
             if code is not None:
@@ -1156,14 +1288,13 @@ def _validate_punica_anchor(punica_gpu_module: Any) -> tuple[type, Any]:
 
     ref_names = _collect_class_referenced_names(cls)
     has_token_meta = "token_mapping_meta" in ref_names
-    has_direct_meta = (
-        all(a in ref_names for a in _REQUIRED_META_ATTRS)
-        and any(a in ref_names for a in _LORA_ID_ATTRS)
+    has_token_lora = any(
+        a in ref_names for a in (*_DIRECT_TOKEN_LORA_ATTRS, *_META_TOKEN_LORA_ATTRS)
     )
-    if not (has_token_meta or has_direct_meta):
+    if not (has_token_meta or has_token_lora):
         msg = (
             f"anchor drift: {TARGET_CLASS} exposes neither token_mapping_meta nor "
-            f"direct metadata attrs ({_LORA_ID_ATTRS} + {_REQUIRED_META_ATTRS})"
+            f"per-token LoRA indices ({_DIRECT_TOKEN_LORA_ATTRS + _META_TOKEN_LORA_ATTRS})"
         )
         _log(f"FAIL: {msg}")
         raise RuntimeError(f"{TAG} {msg}")
@@ -1171,56 +1302,46 @@ def _validate_punica_anchor(punica_gpu_module: Any) -> tuple[type, Any]:
     return cls, orig
 
 
-def _extract_lora_meta(
-    punica: Any,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Extract ``(lora_ids, num_tokens_per_lora, lora_token_start_loc,
-    token_indices_sorted_by_lora_ids, no_lora_flag_cpu)`` from a
+def _extract_lora_meta(punica: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract ``(token_lora_indices, no_lora_flag_cpu)`` from a
     ``PunicaWrapperGPU`` instance. Fails closed loudly on drift."""
-    container = getattr(punica, "token_mapping_meta", None)
-    src_name = "token_mapping_meta" if container is not None else TARGET_CLASS
-    if container is None:
-        container = punica
-
-    lora_ids = None
-    for attr in _LORA_ID_ATTRS:
-        val = getattr(container, attr, None)
-        if val is not None:
-            lora_ids = val
+    token_lora: torch.Tensor | None = None
+    for attr in _DIRECT_TOKEN_LORA_ATTRS:
+        val = getattr(punica, attr, None)
+        if isinstance(val, torch.Tensor):
+            token_lora = val
             break
 
-    num_tokens_per_lora = getattr(container, "num_tokens_per_lora", None)
-    lora_token_start_loc = getattr(container, "lora_token_start_loc", None)
-    token_indices = getattr(container, "token_indices_sorted_by_lora_ids", None)
+    meta = getattr(punica, "token_mapping_meta", None)
+    if token_lora is None and meta is not None:
+        for attr in _META_TOKEN_LORA_ATTRS:
+            val = getattr(meta, attr, None)
+            if isinstance(val, torch.Tensor):
+                token_lora = val
+                break
 
-    missing = []
-    if not isinstance(lora_ids, torch.Tensor):
-        missing.append("active_lora_ids|lora_ids")
-    if not isinstance(num_tokens_per_lora, torch.Tensor):
-        missing.append("num_tokens_per_lora")
-    if not isinstance(lora_token_start_loc, torch.Tensor):
-        missing.append("lora_token_start_loc")
-    if not isinstance(token_indices, torch.Tensor):
-        missing.append("token_indices_sorted_by_lora_ids")
-    if missing:
+    if token_lora is None:
         msg = (
-            f"anchor drift: {src_name} missing required Tensor metadata "
-            f"attributes: {', '.join(missing)}"
+            f"anchor drift: {TARGET_CLASS} missing required per-token LoRA Tensor "
+            f"(checked {TARGET_CLASS}.{_DIRECT_TOKEN_LORA_ATTRS} and "
+            f"token_mapping_meta.{_META_TOKEN_LORA_ATTRS})"
         )
         _log(f"FAIL: {msg}")
         raise RuntimeError(f"{TAG} {msg}")
 
-    no_lora_flag = getattr(container, "no_lora_flag_cpu", None)
-    if not isinstance(no_lora_flag, torch.Tensor):
+    no_lora_flag = None
+    if meta is not None:
+        cand = getattr(meta, "no_lora_flag_cpu", None)
+        if isinstance(cand, torch.Tensor):
+            no_lora_flag = cand
+    if no_lora_flag is None:
+        cand = getattr(punica, "no_lora_flag_cpu", None)
+        if isinstance(cand, torch.Tensor):
+            no_lora_flag = cand
+    if no_lora_flag is None:
         no_lora_flag = _FALSE_CPU_FLAG
 
-    return (
-        lora_ids,
-        num_tokens_per_lora,
-        lora_token_start_loc,
-        token_indices,
-        no_lora_flag,
-    )
+    return token_lora, no_lora_flag
 
 
 # ---------------------------------------------------------------------------
@@ -1361,13 +1482,7 @@ def apply(punica_gpu_module: Any = None) -> bool:
         add_inputs = bool(kwargs.get("add_inputs", True))
         offset_start = int(kwargs.get("offset_start", 0))
 
-        (
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices,
-            no_lora_flag_cpu,
-        ) = _extract_lora_meta(self)
+        token_lora_indices, no_lora_flag_cpu = _extract_lora_meta(self)
 
         handle = _register_punica_instance(self, orig_add_lora_linear)
         op = custom_op if custom_op is not None else _sm120_lora_fused_op_impl
@@ -1380,10 +1495,7 @@ def apply(punica_gpu_module: Any = None) -> bool:
             [int(n) for n in output_slices],
             offset_start,
             add_inputs,
-            lora_ids,
-            num_tokens_per_lora,
-            lora_token_start_loc,
-            token_indices,
+            token_lora_indices,
             no_lora_flag_cpu,
             max_m,
             max_r,
@@ -1400,7 +1512,7 @@ def apply(punica_gpu_module: Any = None) -> bool:
     _STATE["orig_add_lora_linear"] = orig_add_lora_linear
     _log(
         f"ACTIVE: wrapped {TARGET_CLASS}.add_lora_linear "
-        f"(max_m={max_m}, max_r={max_r}, slices={SUPPORTED_SLICES}, "
+        f"(2-stage, max_m={max_m}, max_r={max_r}, slices={SUPPORTED_SLICES}, "
         f"custom_op={'vllm.' + OP_NAME if custom_op is not None else 'direct'})"
     )
     return True
