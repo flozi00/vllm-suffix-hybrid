@@ -652,6 +652,214 @@ def test_nvfp4_lm_head_register_registers_both_oot_layers(monkeypatch):
         lh._state.update(saved_state)
 
 
+def test_nvfp4_lm_head_high_m_dispatch_fallback_257_and_env_override(monkeypatch, capsys):
+    """End-to-end apply() + LogitsProcessor dispatch for M=1..256 + M=257 fallback:
+    - M <= 64 (not capturing): replays captured CUDA graph
+    - M <= 64 (inside foreign CUDA graph capture): runs eager/in-graph directly
+    - M in {65, 80, 128, 160, 256} (eager or capturing): runs direct flashinfer NVFP4
+    - M = 257: falls back to stock BF16 (inner.apply / _fallback_fp32 / super()._apply_head)
+    - SUFFIX_NVFP4_LMHEAD_MAX_M=128 override: M=128 -> NVFP4, M=129 -> stock BF16
+    - register() logs updated M<=256 threshold and rejects BACKEND=ours + MAX_M>64
+    """
+    fake = _install_fake_vllm(monkeypatch)
+    n, k = 512, 256
+    w, _x, g_w, wq, wsf_swz = _lm_problem(n=n, k=k, m=1, seed=42)
+    quant, gemm = _twins(wq, wsf_swz, k)
+
+    events: list[tuple[str, int, str | None]] = []
+
+    def fake_run(st, x2, out=None, backend=None, out_dtype=None, out_f32=None):
+        b = backend or st["backend"][x2.shape[0]]
+        events.append(("run", x2.shape[0], b))
+        return lh.logits_nvfp4(x2, st["w"], st["g_w"], quant, gemm,
+                               out_dtype=out_dtype, out_f32=out_f32)
+
+    monkeypatch.setattr(
+        lh, "_device_ops",
+        lambda _native: (
+            lambda *_a, **_k: None,
+            quant,
+            fake_run,
+            lambda *_a, **_k: None,
+            lambda *_a, **_k: None,
+        ),
+    )
+
+    orig_replay = lh.replay
+
+    def tracked_replay(st, x2, out_dtype=None):
+        events.append(("replay", x2.shape[0], st["backend"][x2.shape[0]]))
+        return orig_replay(st, x2, out_dtype=out_dtype)
+
+    monkeypatch.setattr(lh, "replay", tracked_replay)
+
+    capturing = {"flag": False}
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["flag"])
+
+    head_cls = lh._make_head_cls(native=object())
+    lp_cls = lh._make_logits_processor_cls()
+    fake.PluggableLayer.register_oot(head_cls, name="ParallelLMHead")
+    fake.PluggableLayer.register_oot(lp_cls, name="LogitsProcessor")
+
+    lm_head = fake.ParallelLMHead(n, k)
+    lm_head.weight = nn.Parameter(w, requires_grad=False)
+
+    # Track inner stock BF16 calls
+    orig_inner_apply = lm_head.quant_method.inner.apply
+
+    def tracked_inner_apply(layer, x, bias=None):
+        events.append(("stock_bf16", x.shape[0], None))
+        return orig_inner_apply(layer, x, bias)
+
+    lm_head.quant_method.inner.apply = tracked_inner_apply
+
+    class FakeGraph:
+        def __init__(self, m, is_f32=False):
+            self.m = m
+            self.is_f32 = is_f32
+
+        def replay(self):
+            if self.is_f32:
+                lh.logits_nvfp4(
+                    st["gx"][:self.m], w, g_w, quant, gemm,
+                    out_dtype=torch.float32, out_f32=st["gout_f32"][:self.m],
+                )
+            else:
+                st["gout"][:self.m].copy_(
+                    lh.logits_nvfp4(st["gx"][:self.m], w, g_w, quant, gemm)
+                )
+
+    st = {
+        "n": n,
+        "k": k,
+        "w": w,
+        "g_w": g_w,
+        "max_m": 256,
+        "backend": [None] + ["ours"] * 64 + ["flashinfer"] * 192,
+        "gx": torch.zeros(64, k, dtype=torch.bfloat16),
+        "gout": torch.empty(64, n, dtype=torch.bfloat16),
+        "gout_f32": torch.empty(64, n, dtype=torch.float32),
+        "graphs": [None] + [FakeGraph(m, False) for m in range(1, 65)],
+        "graphs_f32": [None] + [FakeGraph(m, True) for m in range(1, 65)],
+    }
+    lm_head._sfx_lmhead = st
+    lp_f32 = fake.LogitsProcessor(n, head_dtype=torch.float32)
+
+    saved_state = dict(lh._state)
+    lh._state["active"] = True  # skip summary log dependency on _state["backend"]
+    try:
+        # 1. M=64 (not capturing) -> graph replay (both BF16 and FP32)
+        x64 = torch.randn(64, k, dtype=torch.bfloat16)
+        events.clear()
+        out64 = lm_head.quant_method.apply(lm_head, x64)
+        assert out64.shape == (64, n) and out64.dtype == torch.bfloat16
+        assert events == [("replay", 64, "ours")]
+
+        events.clear()
+        out64_f32 = lp_f32._apply_head(lm_head, x64, None)
+        assert out64_f32.shape == (64, n) and out64_f32.dtype == torch.float32
+        assert events == [("replay", 64, "ours")] and lp_f32.super_calls == 0
+
+        # 2. M=64 inside foreign CUDA graph capture -> direct run (no nested graph replay)
+        capturing["flag"] = True
+        events.clear()
+        lm_head.quant_method.apply(lm_head, x64)
+        assert events == [("run", 64, "ours")]
+        capturing["flag"] = False
+
+        # 3. High-M {65, 80, 128, 160, 256}: direct flashinfer NVFP4 (eager AND capturing)
+        for m in (65, 80, 128, 160, 256):
+            xm = torch.randn(m, k, dtype=torch.bfloat16)
+            for cap_flag in (False, True):
+                capturing["flag"] = cap_flag
+                events.clear()
+                got_bf16 = lm_head.quant_method.apply(lm_head, xm)
+                assert got_bf16.shape == (m, n) and got_bf16.dtype == torch.bfloat16
+                assert events == [("run", m, "flashinfer")]
+                assert lh.greedy_ok(xm @ w.t(), got_bf16)
+
+                events.clear()
+                got_f32 = lp_f32._apply_head(lm_head, xm, None)
+                assert got_f32.shape == (m, n) and got_f32.dtype == torch.float32
+                assert events == [("run", m, "flashinfer")]
+                assert lp_f32.super_calls == 0
+                assert lh.greedy_ok(xm @ w.t(), got_f32)
+        capturing["flag"] = False
+
+        # 4. M=257 -> fallback to stock BF16 (BF16 inner.apply, FP32 super()._apply_head)
+        x257 = torch.randn(257, k, dtype=torch.bfloat16)
+        events.clear()
+        out257 = lm_head.quant_method.apply(lm_head, x257)
+        assert out257.shape == (257, n) and out257.dtype == torch.bfloat16
+        assert events == [("stock_bf16", 257, None)]
+
+        events.clear()
+        out257_f32 = lp_f32._apply_head(lm_head, x257, None)
+        assert out257_f32.shape == (257, n) and out257_f32.dtype == torch.float32
+        assert events == [] and lp_f32.super_calls == 1
+
+        # 5. SUFFIX_NVFP4_LMHEAD_MAX_M=128 env override: M=128 NVFP4, M=129 fallback
+        monkeypatch.setenv(lh.MAX_M_ENV, "128")
+        assert lh.max_m_env() == 128
+        st["max_m"] = lh.max_m_env()
+        st["backend"] = [None] + ["ours"] * 64 + ["flashinfer"] * 64
+        events.clear()
+        lm_head.quant_method.apply(lm_head, torch.randn(128, k, dtype=torch.bfloat16))
+        assert events == [("run", 128, "flashinfer")]
+        events.clear()
+        lm_head.quant_method.apply(lm_head, torch.randn(129, k, dtype=torch.bfloat16))
+        assert events == [("stock_bf16", 129, None)]
+
+        # 6. register() boot marker + BACKEND=ours interaction
+        monkeypatch.setenv(lh.GATE, "1")
+        monkeypatch.setenv("SUFFIX_HELION_NVFP4_GEMM", "oxide")
+        fake_native = types.SimpleNamespace(nvfp4_gemm_q_cuda=lambda *a: None)
+        from suffix_hybrid import oxide_kernels
+        monkeypatch.setattr(oxide_kernels, "native", lambda: fake_native)
+        monkeypatch.setattr(oxide_kernels, "manifest",
+                            lambda: {"kernels": [{"name": lh.FAMILY}]})
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+        monkeypatch.setattr(lh, "_make_head_cls", lambda _n: type("H", (), {}))
+
+        # 6a. Default (unset MAX_M_ENV) -> M<=256 + graphs M<=64, eager/in-graph flashinfer M=65..256
+        monkeypatch.delenv(lh.MAX_M_ENV, raising=False)
+        monkeypatch.delenv(lh.BACKEND_ENV, raising=False)
+        fake.op_registry_oot.clear()
+        lh._state["armed"] = False
+        lh.register()
+        h = lh._state.pop("hook", None)
+        if h is not None:
+            h.remove()
+        err = capsys.readouterr().err
+        assert "M<=256 -> NVFP4 decode GEMM, graphs M<=64, eager/in-graph flashinfer M=65..256" in err
+
+        # 6b. BACKEND=ours + explicit MAX_M=128 -> fail loud
+        monkeypatch.setenv(lh.BACKEND_ENV, "ours")
+        monkeypatch.setenv(lh.MAX_M_ENV, "128")
+        fake.op_registry_oot.clear()
+        lh._state["armed"] = False
+        with pytest.raises(ValueError, match="M<=64"):
+            lh.register()
+
+        # 6c. BACKEND=ours + unset MAX_M_ENV -> caps cleanly to M<=64
+        monkeypatch.delenv(lh.MAX_M_ENV, raising=False)
+        fake.op_registry_oot.clear()
+        lh._state["armed"] = False
+        lh.register()
+        h = lh._state.pop("hook", None)
+        if h is not None:
+            h.remove()
+        err2 = capsys.readouterr().err
+        assert "M<=64 -> NVFP4 decode GEMM, bf16/fp32 head_dtype" in err2
+    finally:
+        h = lh._state.pop("hook", None)
+        if h is not None:
+            h.remove()
+        lh._state.clear()
+        lh._state.update(saved_state)
+
+
 # ===========================================================================
 # Part B: sm120_gate_linear + ll_gemm_sm120 MAX_M=32
 # ===========================================================================

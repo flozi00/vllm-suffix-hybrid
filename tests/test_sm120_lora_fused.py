@@ -109,12 +109,15 @@ def _simulate_2stage_triton_tiles(
     block_m: int = LF.BLOCK_M,
     block_n: int = LF.BLOCK_N,
     block_k: int = LF.BLOCK_K,
+    split_k: int | None = None,
 ) -> dict[str, int]:
     """Exact CPU simulation of _sm120_lora_shrink_kernel + _sm120_lora_expand_kernel.
 
-    Mirrors the Triton tile-level control flow (min_id/max_id fast paths,
-    vectorized unique-LoRA while loop, uninitialized mid buffer, write_mask)
-    and returns execution counters so tests can verify zero wasted dots.
+    Mirrors the Triton tile-level control flow (3D deterministic SPLIT_K shrink,
+    empty-tail-split zero stores, min_id/max_id fast paths, vectorized
+    unique-LoRA while loop, uninitialized 4D partial buffer, fused SPLIT_K
+    reduction + scaling in expand, write_mask) and returns execution counters
+    so tests can verify zero wasted dots and zero NaN leakage.
     """
     m, k = int(x.shape[0]), int(x.shape[1])
     num_slices = len(lora_a_stacked)
@@ -122,10 +125,20 @@ def _simulate_2stage_triton_tiles(
     r = int(lora_a_stacked[0].shape[2])
     max_slice_n = max(int(n) for n in output_slices)
 
-    # Poison mid with NaN to PROVE Stage 1 overwrites every valid element (zero FillFunctor)
-    mid = torch.full((num_slices, m, r), float("nan"), dtype=torch.float32)
+    sk = (
+        LF.compute_split_k(m, k, num_slices, block_m=block_m, block_k=block_k)
+        if split_k is None
+        else int(split_k)
+    )
+    k_per_split = LF.compute_k_per_split(k, sk, block_k=block_k)
+
+    # Poison partial with NaN to PROVE Stage 1 overwrites every valid element (zero FillFunctor)
+    partial = torch.full((sk, num_slices, m, r), float("nan"), dtype=torch.float32)
 
     stats = {
+        "split_k": sk,
+        "k_per_split": k_per_split,
+        "shrink_empty_splits": 0,
         "shrink_fast1_inactive": 0,
         "shrink_fast2_uniform": 0,
         "shrink_mixed_tiles": 0,
@@ -150,7 +163,7 @@ def _simulate_2stage_triton_tiles(
         lora_ids = torch.where(in_bounds, raw_64.to(torch.int32), torch.tensor(-1, dtype=torch.int32))
         return m_mask, lora_ids
 
-    # Stage 1: shrink
+    # Stage 1: 3D SPLIT_K shrink
     for pid_m in range(m_tiles):
         m_mask, lora_ids = _tile_lora_ids(pid_m)
         min_id = int(torch.where(m_mask, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
@@ -160,43 +173,60 @@ def _simulate_2stage_triton_tiles(
         tile_rows = m_end - m_start
 
         for pid_s in range(num_slices):
-            if max_id < 0:
-                stats["shrink_fast1_inactive"] += 1
-                mid[pid_s, m_start:m_end, :] = 0.0
-            elif min_id == max_id and min_id >= 0:
-                stats["shrink_fast2_uniform"] += 1
-                acc = torch.zeros((block_m, r), dtype=torch.float32)
-                for k_base in range(0, k, block_k):
-                    k_end = min(k_base + block_k, k)
-                    x_tile = torch.zeros((block_m, k_end - k_base), dtype=x.dtype)
-                    x_tile[:tile_rows] = x[m_start:m_end, k_base:k_end]
-                    a_tile = lora_a_stacked[pid_s][min_id, 0, :, k_base:k_end]
-                    acc = acc + (x_tile.float() @ a_tile.float().t())
-                stats["shrink_dots"] += 1
-                mid[pid_s, m_start:m_end, :] = (acc[:tile_rows] * float(scale))
-            else:
-                stats["shrink_mixed_tiles"] += 1
-                acc = torch.zeros((block_m, r), dtype=torch.float32)
-                rem = m_mask & (lora_ids >= 0)
-                while int(rem.to(torch.int32).max().item()) > 0:
-                    cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
-                    row_match = rem & (lora_ids == cur_id)
-                    dot_acc = torch.zeros((block_m, r), dtype=torch.float32)
-                    for k_base in range(0, k, block_k):
-                        k_end = min(k_base + block_k, k)
-                        x_tile = torch.zeros((block_m, k_end - k_base), dtype=x.dtype)
-                        x_tile[:tile_rows] = x[m_start:m_end, k_base:k_end]
-                        x_tile = torch.where(row_match[:, None], x_tile, torch.zeros_like(x_tile))
-                        a_tile = lora_a_stacked[pid_s][cur_id, 0, :, k_base:k_end]
-                        dot_acc = dot_acc + (x_tile.float() @ a_tile.float().t())
+            for pid_k in range(sk):
+                if sk == 1:
+                    k_start = 0
+                    k_end = k
+                else:
+                    k_start = pid_k * k_per_split
+                    k_end = min(k_start + k_per_split, k)
+
+                if sk > 1 and k_start >= k:
+                    stats["shrink_empty_splits"] += 1
+                    partial[pid_k, pid_s, m_start:m_end, :] = 0.0
+                    continue
+
+                if max_id < 0:
+                    stats["shrink_fast1_inactive"] += 1
+                    partial[pid_k, pid_s, m_start:m_end, :] = 0.0
+                elif min_id == max_id and min_id >= 0:
+                    stats["shrink_fast2_uniform"] += 1
+                    acc = torch.zeros((block_m, r), dtype=torch.float32)
+                    k_len = k_end - k_start
+                    for k_rel in range(0, k_len, block_k):
+                        kb = k_start + k_rel
+                        ke = min(kb + block_k, k_end)
+                        x_tile = torch.zeros((block_m, ke - kb), dtype=x.dtype)
+                        x_tile[:tile_rows] = x[m_start:m_end, kb:ke]
+                        a_tile = lora_a_stacked[pid_s][min_id, 0, :, kb:ke]
+                        acc = acc + (x_tile.float() @ a_tile.float().t())
                     stats["shrink_dots"] += 1
-                    acc = torch.where(row_match[:, None], dot_acc, acc)
-                    rem = rem & (lora_ids != cur_id)
-                mid[pid_s, m_start:m_end, :] = (acc[:tile_rows] * float(scale))
+                    partial[pid_k, pid_s, m_start:m_end, :] = acc[:tile_rows]
+                else:
+                    stats["shrink_mixed_tiles"] += 1
+                    acc = torch.zeros((block_m, r), dtype=torch.float32)
+                    rem = m_mask & (lora_ids >= 0)
+                    k_len = k_end - k_start
+                    while int(rem.to(torch.int32).max().item()) > 0:
+                        cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+                        row_match = rem & (lora_ids == cur_id)
+                        dot_acc = torch.zeros((block_m, r), dtype=torch.float32)
+                        for k_rel in range(0, k_len, block_k):
+                            kb = k_start + k_rel
+                            ke = min(kb + block_k, k_end)
+                            x_tile = torch.zeros((block_m, ke - kb), dtype=x.dtype)
+                            x_tile[:tile_rows] = x[m_start:m_end, kb:ke]
+                            x_tile = torch.where(row_match[:, None], x_tile, torch.zeros_like(x_tile))
+                            a_tile = lora_a_stacked[pid_s][cur_id, 0, :, kb:ke]
+                            dot_acc = dot_acc + (x_tile.float() @ a_tile.float().t())
+                        stats["shrink_dots"] += 1
+                        acc = torch.where(row_match[:, None], dot_acc, acc)
+                        rem = rem & (lora_ids != cur_id)
+                    partial[pid_k, pid_s, m_start:m_end, :] = acc[:tile_rows]
 
-    assert not torch.isnan(mid).any(), "Stage 1 left NaN in mid!"
+    assert not torch.isnan(partial).any(), "Stage 1 left NaN in partial!"
 
-    # Stage 2: expand
+    # Stage 2: expand with fused SPLIT_K reduction + scaling
     slice_offs = []
     running = int(offset_start)
     for n_s in output_slices:
@@ -230,8 +260,16 @@ def _simulate_2stage_triton_tiles(
                         y[m_start:m_end, cur_off + n_start : cur_off + n_end] = 0
                     continue
 
-                mid_tile = torch.zeros((block_m, r), dtype=b_dtype)
-                mid_tile[:tile_rows] = mid[pid_s, m_start:m_end, :].to(b_dtype)
+                active_mask = (lora_ids[:tile_rows] >= 0)[:, None]
+                mid_acc = torch.zeros((block_m, r), dtype=torch.float32)
+                for sk_i in range(sk):
+                    chunk = torch.where(
+                        active_mask,
+                        partial[sk_i, pid_s, m_start:m_end, :],
+                        torch.zeros((tile_rows, r), dtype=torch.float32),
+                    )
+                    mid_acc[:tile_rows] += chunk
+                mid_tile = (mid_acc * float(scale)).to(b_dtype)
 
                 if min_id == max_id and min_id >= 0:
                     stats["expand_fast2_uniform"] += 1
@@ -452,7 +490,7 @@ def _make_mock_punica_module(
 @pytest.fixture(autouse=True)
 def _clean_env_and_state(monkeypatch):
     """Isolate env vars, module _STATE, _PUNICA_REGISTRY, and sys.meta_path."""
-    for env in (LF.GATE_ENV, LF.MAX_M_ENV, LF.MAX_R_ENV):
+    for env in (LF.GATE_ENV, LF.MAX_M_ENV, LF.MAX_M_ALIAS_ENV, LF.MAX_R_ENV):
         monkeypatch.delenv(env, raising=False)
 
     orig_state = dict(LF._STATE)
@@ -485,7 +523,8 @@ def _clean_env_and_state(monkeypatch):
 # ===========================================================================
 def test_env_gating_defaults_and_parsing(monkeypatch):
     assert LF.is_enabled() is False
-    assert LF.max_m_env() == 64
+    assert LF.DEFAULT_MAX_M == 256
+    assert LF.max_m_env() == 256
     assert LF.max_r_env() == 32
 
     for off_val in ("", "0", "false", "true", "yes", "2"):
@@ -495,10 +534,20 @@ def test_env_gating_defaults_and_parsing(monkeypatch):
     monkeypatch.setenv(LF.GATE_ENV, "1")
     assert LF.is_enabled() is True
 
+    # Both SUFFIX_SM120_LORA_MAX_M and SUFFIX_SM120_LORA_FUSED_MAX_M override max_m
+    monkeypatch.setenv(LF.MAX_M_ALIAS_ENV, "192")
+    assert LF.max_m_env() == 192
     monkeypatch.setenv(LF.MAX_M_ENV, "128")
     monkeypatch.setenv(LF.MAX_R_ENV, "16")
     assert LF.max_m_env() == 128
     assert LF.max_r_env() == 16
+
+    monkeypatch.delenv(LF.MAX_M_ENV, raising=False)
+    for bad in ("0", "-4", "abc", "99999"):
+        monkeypatch.setenv(LF.MAX_M_ALIAS_ENV, bad)
+        with pytest.raises(ValueError, match=LF.MAX_M_ALIAS_ENV):
+            LF.max_m_env()
+    monkeypatch.delenv(LF.MAX_M_ALIAS_ENV, raising=False)
 
     for bad in ("0", "-4", "abc", "99999"):
         monkeypatch.setenv(LF.MAX_M_ENV, bad)
@@ -602,6 +651,7 @@ def test_fail_closed_on_anchor_drift(monkeypatch):
 # 2. Grid / BLOCK_R sizing, Triton 3.6 AST verification, and custom-op schema
 # ===========================================================================
 def test_compute_block_r_and_2stage_grids():
+    assert LF.BLOCK_K == 64
     assert LF.compute_block_r(1) == 16
     assert LF.compute_block_r(8) == 16
     assert LF.compute_block_r(16) == 16
@@ -612,17 +662,77 @@ def test_compute_block_r_and_2stage_grids():
     with pytest.raises(ValueError):
         LF.compute_block_r(0)
 
-    # MistralLarge5 wqkv_gate (3072, 9216, 4608, 1536): 4 slices, max_slice_n = 9216
-    assert LF.compute_shrink_grid(m=16, num_slices=4) == (1, 4)
+    # MistralLarge5 / Nemochonk wqkv_gate (3072, 9216, 4608, 1536), K=3072:
+    # 3D shrink grid saturates 188-SM SM120 with SPLIT_K in (1, 4, 8, 16)
+    assert LF.compute_shrink_grid(m=16, num_slices=4, k=3072) == (1, 4, 16)
     assert LF.compute_expand_grid(m=16, max_slice_n=9216, num_slices=4) == (1, 4, 72)
-    assert LF.compute_shrink_grid(m=64, num_slices=4) == (4, 4)
+    assert LF.compute_shrink_grid(m=64, num_slices=4, k=3072) == (4, 4, 16)
     assert LF.compute_expand_grid(m=64, max_slice_n=9216, num_slices=4) == (4, 4, 72)
+    assert LF.compute_shrink_grid(m=160, num_slices=4, k=3072) == (10, 4, 8)
+    assert LF.compute_shrink_grid(m=256, num_slices=4, k=3072) == (16, 4, 4)
 
-    # Edge M values: 1, 15, 17
-    assert LF.compute_shrink_grid(m=1, num_slices=1) == (1, 1)
-    assert LF.compute_shrink_grid(m=15, num_slices=2) == (1, 2)
-    assert LF.compute_shrink_grid(m=17, num_slices=3) == (2, 3)
+    # Edge M values with small K -> SPLIT_K=1
+    assert LF.compute_shrink_grid(m=1, num_slices=1, k=128) == (1, 1, 1)
+    assert LF.compute_shrink_grid(m=15, num_slices=2, k=256) == (1, 2, 1)
+    assert LF.compute_shrink_grid(m=17, num_slices=3, k=64) == (2, 3, 1)
+    assert LF.compute_shrink_grid(m=17, num_slices=3) == (2, 3, 1)
     assert LF.compute_expand_grid(m=17, max_slice_n=40, num_slices=2) == (2, 2, 1)
+
+    with pytest.raises(ValueError, match="split_k"):
+        LF.compute_shrink_grid(m=16, num_slices=4, split_k=3)
+
+
+def test_compute_split_k_and_k_per_split_saturation():
+    # Small K (< 512) always selects SPLIT_K=1
+    for k in (1, 64, 140, 256, 511):
+        for m in (1, 16, 64, 160, 256):
+            assert LF.compute_split_k(m, k, 4) == 1
+
+    # 512 <= K < 1024 selects SPLIT_K=4 (unless base_ctas >= 256)
+    for k in (512, 768, 1023):
+        assert LF.compute_split_k(16, k, 1) == 4
+        assert LF.compute_split_k(64, k, 4) == 4
+        assert LF.compute_split_k(256, k, 4) == 4
+
+    # 1024 <= K < 2048 selects 16 for tiny base grids (<=8), 8 for medium, 4 for large
+    assert LF.compute_split_k(16, 1024, 1) == 16
+    assert LF.compute_split_k(16, 1024, 4) == 16
+    assert LF.compute_split_k(64, 1024, 4) == 8   # 16 * 8 = 128 CTAs
+    assert LF.compute_split_k(160, 1536, 4) == 8  # 40 * 8 = 320 CTAs
+    assert LF.compute_split_k(256, 1024, 4) == 4  # 64 * 4 = 256 CTAs
+
+    # K >= 2048 saturates SM120 (~128-384 CTAs across 188 SMs)
+    assert LF.compute_split_k(5, 3072, 1) == 16
+    assert LF.compute_split_k(64, 2048, 4) == 16   # 16 * 16 = 256 CTAs
+    assert LF.compute_split_k(64, 3072, 4) == 16   # 16 * 16 = 256 CTAs (Wave-3 fix!)
+    assert LF.compute_split_k(80, 3072, 4) == 16   # 20 * 16 = 320 CTAs
+    assert LF.compute_split_k(128, 3072, 4) == 8   # 32 * 8 = 256 CTAs
+    assert LF.compute_split_k(160, 3072, 4) == 8   # 40 * 8 = 320 CTAs
+    assert LF.compute_split_k(192, 3072, 4) == 8   # 48 * 8 = 384 CTAs
+    assert LF.compute_split_k(256, 3072, 4) == 4   # 64 * 4 = 256 CTAs
+    assert LF.compute_split_k(256, 3072, 1) == 16  # 16 * 16 = 256 CTAs (o_proj/down_proj)
+    assert LF.compute_split_k(256, 3072, 2) == 8   # 32 * 8 = 256 CTAs (gate_up)
+    # Already saturated base grid (>= 256 CTAs) -> SPLIT_K=1
+    assert LF.compute_split_k(1024, 3072, 4) == 1
+
+    # BLOCK_K=64 alignment of k_per_split
+    assert LF.compute_k_per_split(3072, 16) == 192  # exact 3 * 64!
+    assert LF.compute_k_per_split(2048, 16) == 128  # exact 2 * 64
+    assert LF.compute_k_per_split(1024, 16) == 64   # exact 1 * 64
+    assert LF.compute_k_per_split(1024, 8) == 128   # exact 2 * 64
+    assert LF.compute_k_per_split(512, 4) == 128    # exact 2 * 64
+    assert LF.compute_k_per_split(140, 1) == 140
+    # Non-multiple K rounds up to BLOCK_K multiples so every split starts aligned
+    for k in (37, 513, 1000, 2055, 3000):
+        for sk in (4, 8, 16):
+            kps = LF.compute_k_per_split(k, sk)
+            assert kps % LF.BLOCK_K == 0
+            assert kps * sk >= k
+
+    with pytest.raises(ValueError):
+        LF.compute_split_k(0, 3072, 4)
+    with pytest.raises(ValueError):
+        LF.compute_k_per_split(3072, 0)
 
 
 def _inspect_triton_kernel(kernel_obj) -> tuple[str, ast.FunctionDef]:
@@ -692,17 +802,18 @@ def _assert_triton_36_rules(
 
 
 def test_triton_36_ast_both_kernels_and_zero_fillfunctor_launcher():
-    # Stage 1: shrink kernel
+    # Stage 1: shrink kernel (3D lock-free SPLIT_K)
     shrink_src, shrink_def = _inspect_triton_kernel(LF._sm120_lora_shrink_kernel)
     assert shrink_def.name == "_sm120_lora_shrink_kernel"
     _assert_triton_36_rules(
         shrink_src,
         shrink_def,
-        expected_constexpr={"NUM_SLICES", "BLOCK_M", "BLOCK_R", "BLOCK_K"},
+        expected_constexpr={"NUM_SLICES", "SPLIT_K", "BLOCK_M", "BLOCK_R", "BLOCK_K"},
         scalar_param_names={
             "x_sm",
-            "mid_ss",
-            "mid_sm",
+            "partial_sk",
+            "partial_ss",
+            "partial_sm",
             "a0_s0",
             "a0_sr",
             "a1_s0",
@@ -716,21 +827,30 @@ def test_triton_36_ast_both_kernels_and_zero_fillfunctor_launcher():
             "K",
             "R",
             "num_loras",
-            "scale",
+            "k_per_split",
         },
         min_dot_count=2,  # Fast path 2 + mixed path
     )
+    assert "if k_start >= K:" in shrink_src
 
-    # Stage 2: expand kernel
+    # Stage 2: expand kernel (with fused SPLIT_K reduction + scaling)
     expand_src, expand_def = _inspect_triton_kernel(LF._sm120_lora_expand_kernel)
     assert expand_def.name == "_sm120_lora_expand_kernel"
     _assert_triton_36_rules(
         expand_src,
         expand_def,
-        expected_constexpr={"NUM_SLICES", "BLOCK_M", "BLOCK_N", "BLOCK_R", "ADD_INPUTS"},
+        expected_constexpr={
+            "NUM_SLICES",
+            "SPLIT_K",
+            "BLOCK_M",
+            "BLOCK_N",
+            "BLOCK_R",
+            "ADD_INPUTS",
+        },
         scalar_param_names={
-            "mid_ss",
-            "mid_sm",
+            "partial_sk",
+            "partial_ss",
+            "partial_sm",
             "y_sm",
             "b0_s0",
             "b0_sn",
@@ -752,16 +872,29 @@ def test_triton_36_ast_both_kernels_and_zero_fillfunctor_launcher():
             "M",
             "R",
             "num_loras",
+            "scale",
         },
         min_dot_count=2,  # Fast path 2 + mixed path
     )
     assert "if n_start >= cur_n:" in expand_src
     assert "if ADD_INPUTS:" in expand_src
+    assert "tl.static_range(SPLIT_K)" in expand_src
 
-    # Launcher: MUST use torch.empty for mid (ZERO FillFunctor<float>, NO torch.zeros)
+    # Launcher: MUST use torch.empty for partial (ZERO FillFunctor<float>, NO torch.zeros)
+    # and stay well within SM120's 99 KB shared memory budget.
     launcher_src = inspect.getsource(LF._launch_sm120_lora_fused_triton)
     assert "torch.empty(" in launcher_src
     assert "torch.zeros(" not in launcher_src
+    assert "SPLIT_K=split_k" in launcher_src
+    assert "num_warps=4" in launcher_src
+    assert "num_stages=2" in launcher_src
+
+    # SMEM sanity check for SM120 (99 KB limit), even at worst-case BLOCK_R=64, num_stages=2:
+    # Shrink per-stage: (BLOCK_M * BLOCK_K + BLOCK_R * BLOCK_K) * 2 bytes
+    shrink_smem_r64 = 2 * (LF.BLOCK_M * LF.BLOCK_K + 64 * LF.BLOCK_K) * 2
+    expand_smem_r64 = 2 * (LF.BLOCK_M * 64 + LF.BLOCK_N * 64) * 2
+    assert shrink_smem_r64 <= 99 * 1024
+    assert expand_smem_r64 <= 99 * 1024
 
 
 def test_custom_op_schema_and_cuda_graph_fake_impl(monkeypatch):
@@ -1377,3 +1510,341 @@ def test_install_post_import_hook_fires_on_deferred_import(monkeypatch):
         isinstance(f, LF._PostImportFinder) and f.target == dummy_target
         for f in sys.meta_path
     )
+
+
+# ===========================================================================
+# 6. Lock-free SPLIT_K (1, 4, 8, 16), high-M (80..256), 8-LoRA mixed tiles,
+#    and end-to-end fake-Triton launcher tests on macOS CPU
+# ===========================================================================
+@pytest.mark.parametrize("split_k", [1, 4, 8, 16])
+@pytest.mark.parametrize("k", [37, 513, 1000, 3072])
+@pytest.mark.parametrize("pattern", ["uniform", "all_inactive", "mixed_8_with_inactive"])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_split_k_all_values_aligned_and_non_aligned_k(split_k, k, pattern, add_inputs):
+    """Verify exact numerical parity & zero NaN leakage across all SPLIT_K in (1, 4, 8, 16),
+    including non-aligned K that produces empty tail splits (k_start >= K) and
+    tiles with 8 distinct active LoRAs + inactive (-1) rows."""
+    torch.manual_seed(400 + split_k * 17 + k)
+    num_loras = 8
+    m = 19  # 2 M-tiles (16 + 3)
+    r = 16
+    slices = (32, 70)
+    total_n = sum(slices)
+    dtype = torch.bfloat16
+    scale = 0.625
+
+    if pattern == "uniform":
+        token_lora_ids = [5] * m
+    elif pattern == "all_inactive":
+        token_lora_ids = [-1] * m
+    else:
+        # Tile 0 contains all 8 distinct active LoRAs (0..7) plus -1 rows; tile 1 has mixed
+        token_lora_ids = [0, 1, 2, 3, 4, 5, 6, 7, -1, 7, 5, -1, 3, 1, 0, -1, 6, -1, 2]
+
+    x = torch.randn(m, k, dtype=dtype) * 0.25
+    y_init = (
+        torch.randn(m, total_n, dtype=torch.float32)
+        if add_inputs
+        else torch.full((m, total_n), -3.5, dtype=torch.float32)
+    )
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, dtype)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64)
+
+    y_sim = y_init.clone()
+    stats = _simulate_2stage_triton_tiles(
+        y_sim,
+        x,
+        a_stacked,
+        b_stacked,
+        scale,
+        slices,
+        tok_lora,
+        add_inputs=add_inputs,
+        split_k=split_k,
+    )
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, scale, slices, token_lora_ids, add_inputs=add_inputs
+    )
+
+    # bf16 intermediate cast bounds error to bf16 precision (~1.6e-2 rtol)
+    rtol, atol = _tol_for(dtype)
+    torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
+
+    # Verify empty tail splits fired whenever the last split starts at/past K
+    if split_k > 1 and (split_k - 1) * stats["k_per_split"] >= k:
+        assert stats["shrink_empty_splits"] > 0
+    else:
+        assert stats["shrink_empty_splits"] == 0
+
+    # Verify inactive rows stay bitwise identical (add_inputs=True) or exact 0 (False)
+    inactive = [i for i, lid in enumerate(token_lora_ids) if lid < 0]
+    if inactive:
+        if add_inputs:
+            assert torch.equal(y_sim[inactive], y_init[inactive])
+        else:
+            assert torch.equal(y_sim[inactive], torch.zeros_like(y_sim[inactive]))
+
+
+@pytest.mark.parametrize("m", [80, 128, 160, 192, 256])
+@pytest.mark.parametrize("num_slices", [1, 2, 3, 4])
+@pytest.mark.parametrize("x_dtype,y_dtype", [(torch.bfloat16, torch.bfloat16), (torch.float16, torch.float16), (torch.bfloat16, torch.float32)])
+def test_high_m_routing_and_parity_up_to_256(monkeypatch, m, num_slices, x_dtype, y_dtype):
+    """M=80 (c=16 k=4), 128, 160 (c=32 k=4), 192 (c=32 k=5), 256 all route through
+    the 2-stage kernel under DEFAULT_MAX_M=256 with zero fallback to orig Punica."""
+    torch.manual_seed(900 + m + num_slices)
+    monkeypatch.setenv(LF.GATE_ENV, "1")
+    monkeypatch.setattr(LF, "_device_capability", lambda: (12, 0))
+
+    orig_calls: list[dict[str, Any]] = []
+    mod = _make_mock_punica_module(meta_layout="property", record_orig_calls=orig_calls)
+    assert LF.apply(mod) is True
+
+    num_loras = 8
+    k = 1024  # triggers SPLIT_K in (4, 8, 16) depending on M & num_slices
+    r = 16
+    slices = tuple(48 + 16 * s for s in range(num_slices))
+    total_n = sum(slices)
+
+    # Mix all 8 active LoRAs + inactive (-1) rows across all M-tiles
+    token_lora_ids = [(-1 if (i % 9 == 8) else (i % num_loras)) for i in range(m)]
+    x = torch.randn(m, k, dtype=x_dtype) * 0.25
+    y_init = torch.randn(m, total_n, dtype=y_dtype)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, x_dtype)
+    meta = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64, pad_len=m + 8)
+    punica = mod.PunicaWrapperGPU(meta)
+
+    y_got = y_init.clone()
+    punica.add_lora_linear(y_got, x, a_stacked, b_stacked, 0.5, slices)
+    assert len(orig_calls) == 0, f"M={m} <= DEFAULT_MAX_M=256 must NOT fall back to orig"
+
+    y_sim = y_init.clone()
+    stats = _simulate_2stage_triton_tiles(
+        y_sim, x, a_stacked, b_stacked, 0.5, slices, meta[0], add_inputs=True
+    )
+    assert stats["split_k"] in LF.SUPPORTED_SPLIT_K
+    assert stats["split_k"] == LF.compute_split_k(m, k, num_slices)
+
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, 0.5, slices, token_lora_ids, add_inputs=True
+    )
+    rtol = max(_tol_for(x_dtype)[0], _tol_for(y_dtype)[0])
+    atol = max(_tol_for(x_dtype)[1], _tol_for(y_dtype)[1])
+    torch.testing.assert_close(y_got, y_naive, rtol=rtol, atol=atol)
+    torch.testing.assert_close(y_sim, y_naive, rtol=rtol, atol=atol)
+
+    # M = 257 (> DEFAULT_MAX_M=256) delegates cleanly to orig
+    if m == 256 and num_slices == 1 and x_dtype == torch.bfloat16 and y_dtype == torch.bfloat16:
+        tok_257 = [i % num_loras for i in range(257)]
+        punica_257 = mod.PunicaWrapperGPU(_make_token_lora_tensor(tok_257))
+        x257 = torch.randn(257, k, dtype=x_dtype)
+        y257 = torch.randn(257, total_n, dtype=y_dtype)
+        punica_257.add_lora_linear(y257, x257, a_stacked, b_stacked, 0.5, slices)
+        assert len(orig_calls) == 1
+        assert orig_calls[0]["m"] == 257
+
+
+@pytest.mark.parametrize(
+    "m,k,slices,expected_split_k,add_inputs,capturing",
+    [
+        # Wave-3 exact Nemochonk shape: M=64, K=3072, 4 slices -> SPLIT_K=16, 256 CTAs!
+        (64, 3072, (64, 128, 96, 48), 16, True, False),
+        # c=32 k=4 (M=160), K=3072, 4 slices -> SPLIT_K=8, 320 CTAs
+        (160, 3072, (64, 96, 64, 32), 8, True, False),
+        # M=256, K=3072, 4 slices -> SPLIT_K=4, 256 CTAs
+        (256, 3072, (32, 64, 32, 32), 4, False, False),
+        # Small non-aligned K -> SPLIT_K=1
+        (19, 200, (40, 70), 1, True, False),
+        # Non-aligned K with SPLIT_K=4 and empty tail split + CUDA graph capture mode
+        (32, 513, (64, 48), 4, True, True),
+    ],
+)
+def test_fake_triton_launcher_end_to_end_cpu(
+    monkeypatch, m, k, slices, expected_split_k, add_inputs, capturing
+):
+    """Execute the real ``_launch_sm120_lora_fused_triton`` on CPU via fake Triton
+    grid launchers, verifying 3D shrink_grid, NaN-poisoned torch.empty partial buffer,
+    zero torch.zeros calls, exact strides/constexprs, and oracle numerical parity."""
+    torch.manual_seed(1234 + m + k)
+    num_loras = 8
+    r = 16
+    num_slices = len(slices)
+    total_n = sum(slices)
+    dtype = torch.bfloat16
+    scale = 0.75
+
+    token_lora_ids = [(-1 if (i % 7 == 0) else (i % num_loras)) for i in range(m)]
+    x = torch.randn(m, k, dtype=dtype) * 0.25
+    y_init = torch.randn(m, total_n, dtype=torch.float32)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, dtype)
+    tok_lora, _ = _make_token_lora_tensor(token_lora_ids, dtype=torch.int64)
+
+    launches: list[dict[str, Any]] = []
+    zeros_called = False
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
+
+    def _poisoning_empty(*args, **kwargs):
+        t = orig_empty(*args, **kwargs)
+        if t.is_floating_point():
+            t.fill_(float("nan"))
+        return t
+
+    def _forbid_zeros(*args, **kwargs):
+        nonlocal zeros_called
+        zeros_called = True
+        return orig_zeros(*args, **kwargs)
+
+    class _FakeShrinkKernel:
+        def __getitem__(self, grid):
+            def _call(
+                x_t, x_sm, partial_t, p_sk, p_ss, p_sm,
+                a0, a0_s0, a0_sr, a1, a1_s0, a1_sr, a2, a2_s0, a2_sr, a3, a3_s0, a3_sr,
+                tok_t, tok_s0, M_arg, K_arg, R_arg, nl_arg, kps_arg,
+                *, NUM_SLICES, SPLIT_K, BLOCK_M, BLOCK_R, BLOCK_K, num_warps, num_stages,
+            ):
+                launches.append(
+                    {
+                        "stage": "shrink",
+                        "grid": grid,
+                        "partial_shape": tuple(partial_t.shape),
+                        "partial_dtype": partial_t.dtype,
+                        "strides": (p_sk, p_ss, p_sm),
+                        "k_per_split": kps_arg,
+                        "NUM_SLICES": NUM_SLICES,
+                        "SPLIT_K": SPLIT_K,
+                        "BLOCK_M": BLOCK_M,
+                        "BLOCK_R": BLOCK_R,
+                        "BLOCK_K": BLOCK_K,
+                        "num_warps": num_warps,
+                        "num_stages": num_stages,
+                    }
+                )
+                a_all = (a0, a1, a2, a3)[:NUM_SLICES]
+                # Execute exact 3D SPLIT_K shrink into partial_t using its actual strides
+                raw_ids = tok_t[:M_arg].to(torch.long)
+                clamped = torch.where(
+                    (raw_ids >= 0) & (raw_ids < nl_arg),
+                    raw_ids,
+                    torch.full_like(raw_ids, -1),
+                )
+                for pid_k in range(SPLIT_K):
+                    k_start = 0 if SPLIT_K == 1 else pid_k * kps_arg
+                    k_end = K_arg if SPLIT_K == 1 else min(k_start + kps_arg, K_arg)
+                    for pid_s in range(NUM_SLICES):
+                        if SPLIT_K > 1 and k_start >= K_arg:
+                            partial_t[pid_k, pid_s].zero_()
+                            continue
+                        partial_t[pid_k, pid_s].zero_()
+                        for lid in torch.unique(clamped).tolist():
+                            if lid < 0:
+                                continue
+                            rows = torch.nonzero(clamped == lid, as_tuple=False).squeeze(-1)
+                            a_w = a_all[pid_s][lid, 0, :R_arg, k_start:k_end].float()
+                            partial_t[pid_k, pid_s, rows, :R_arg] = (
+                                x_t[rows, k_start:k_end].float() @ a_w.t()
+                            )
+                assert not torch.isnan(partial_t).any(), "shrink left NaN in partial!"
+
+            return _call
+
+    class _FakeExpandKernel:
+        def __getitem__(self, grid):
+            def _call(
+                partial_t, p_sk, p_ss, p_sm, y_t, y_sm,
+                b0, b0_s0, b0_sn, b1, b1_s0, b1_sn, b2, b2_s0, b2_sn, b3, b3_s0, b3_sn,
+                n0, n1, n2, n3, off0, off1, off2, off3,
+                tok_t, tok_s0, M_arg, R_arg, nl_arg, scale_arg,
+                *, NUM_SLICES, SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_R, ADD_INPUTS, num_warps, num_stages,
+            ):
+                launches.append(
+                    {
+                        "stage": "expand",
+                        "grid": grid,
+                        "scale": scale_arg,
+                        "NUM_SLICES": NUM_SLICES,
+                        "SPLIT_K": SPLIT_K,
+                        "BLOCK_M": BLOCK_M,
+                        "BLOCK_N": BLOCK_N,
+                        "BLOCK_R": BLOCK_R,
+                        "ADD_INPUTS": ADD_INPUTS,
+                        "num_warps": num_warps,
+                        "num_stages": num_stages,
+                    }
+                )
+                b_all = (b0, b1, b2, b3)[:NUM_SLICES]
+                n_all = (n0, n1, n2, n3)[:NUM_SLICES]
+                off_all = (off0, off1, off2, off3)[:NUM_SLICES]
+                raw_ids = tok_t[:M_arg].to(torch.long)
+                clamped = torch.where(
+                    (raw_ids >= 0) & (raw_ids < nl_arg),
+                    raw_ids,
+                    torch.full_like(raw_ids, -1),
+                )
+                inactive = torch.nonzero(clamped < 0, as_tuple=False).squeeze(-1)
+                for pid_s in range(NUM_SLICES):
+                    cur_n = n_all[pid_s]
+                    cur_off = off_all[pid_s]
+                    if not ADD_INPUTS and inactive.numel() > 0:
+                        y_t[inactive, cur_off : cur_off + cur_n] = 0
+                    mid_reduced = partial_t[:, pid_s, :M_arg, :R_arg].sum(dim=0)
+                    mid_scaled = (mid_reduced * float(scale_arg)).to(b_all[pid_s].dtype).float()
+                    for lid in torch.unique(clamped).tolist():
+                        if lid < 0:
+                            continue
+                        rows = torch.nonzero(clamped == lid, as_tuple=False).squeeze(-1)
+                        b_w = b_all[pid_s][lid, 0, :cur_n, :R_arg].float()
+                        delta = mid_scaled[rows] @ b_w.t()
+                        if ADD_INPUTS:
+                            prev = y_t[rows, cur_off : cur_off + cur_n].float()
+                            y_t[rows, cur_off : cur_off + cur_n] = (prev + delta).to(y_t.dtype)
+                        else:
+                            y_t[rows, cur_off : cur_off + cur_n] = delta.to(y_t.dtype)
+
+            return _call
+
+    monkeypatch.setattr(LF, "_HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(LF, "_sm120_lora_shrink_kernel", _FakeShrinkKernel())
+    monkeypatch.setattr(LF, "_sm120_lora_expand_kernel", _FakeExpandKernel())
+    monkeypatch.setattr(torch, "empty", _poisoning_empty)
+    monkeypatch.setattr(torch, "zeros", _forbid_zeros)
+
+    y_got = y_init.clone()
+    LF._launch_sm120_lora_fused_triton(
+        y_got, x, a_stacked, b_stacked, scale, slices, 0, add_inputs, tok_lora
+    )
+
+    # Restore torch.zeros/empty before assertions/oracle
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    monkeypatch.setattr(torch, "zeros", orig_zeros)
+
+    assert zeros_called is False, "Launcher must NEVER call torch.zeros (zero FillFunctor!)"
+    assert len(launches) == 2
+    s_rec, e_rec = launches
+    assert s_rec["stage"] == "shrink"
+    assert s_rec["grid"] == (LF.cdiv(m, LF.BLOCK_M), num_slices, expected_split_k)
+    assert s_rec["partial_shape"] == (expected_split_k, num_slices, m, r)
+    assert s_rec["partial_dtype"] == torch.float32
+    assert s_rec["SPLIT_K"] == expected_split_k
+    assert s_rec["k_per_split"] == LF.compute_k_per_split(k, expected_split_k)
+    assert s_rec["BLOCK_K"] == 64
+    assert s_rec["num_warps"] == 4
+    assert s_rec["num_stages"] == 2
+
+    assert e_rec["stage"] == "expand"
+    assert e_rec["grid"] == (LF.cdiv(m, LF.BLOCK_M), num_slices, LF.cdiv(max(slices), LF.BLOCK_N))
+    assert e_rec["SPLIT_K"] == expected_split_k
+    assert e_rec["scale"] == scale
+    assert e_rec["ADD_INPUTS"] is add_inputs
+    assert e_rec["num_warps"] == 4
+    assert e_rec["num_stages"] == 2
+    if capturing:
+        assert LF._STATE["launch_logged"] is False
+
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, scale, slices, token_lora_ids, add_inputs=add_inputs
+    )
+    rtol, atol = _tol_for(dtype)
+    torch.testing.assert_close(y_got, y_naive, rtol=rtol, atol=atol)
+
