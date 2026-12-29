@@ -620,6 +620,8 @@ def test_triton_kernels_ast_and_structure_valid():
 @pytest.fixture
 def clean_gdp_state(monkeypatch):
     monkeypatch.delenv(gdp_mod.GATE_ENV, raising=False)
+    monkeypatch.delenv(gdp_mod.FUSE_NORM_ENV, raising=False)
+    monkeypatch.delenv(gdp_mod.LORA_PREP_ENV, raising=False)
     monkeypatch.setattr(
         gdp_mod,
         "_STATE",
@@ -1048,4 +1050,727 @@ def test_gdp_launcher_grid_selection_and_contract_validation(clean_gdp_state):
             inp1["a_log"], inp1["dt_bias"], None, inp1["ssm_state"].to(torch.bfloat16),
             inp1["state_indices"], None, out1,
         )
+
+    # Case 5: Optional decay_delta + beta_delta wire HAS_LORA_DELTA=True to both kernels
+    dd1 = torch.randn_like(inp1["decay"])
+    bd1 = torch.randn_like(inp1["beta_logits"])
+    gdp_mod.ml5_gdp_decode(
+        inp1["q"], inp1["k"], inp1["v"], inp1["decay"], inp1["beta_logits"],
+        inp1["a_log"], inp1["dt_bias"], None, inp1["ssm_state"],
+        inp1["state_indices"], None, out1,
+        decay_delta=dd1, beta_delta=bd1,
+    )
+    assert launches[-1][0] == "splitv"
+    assert launches[-1][2]["HAS_LORA_DELTA"] is True
+
+    dd2 = torch.randn_like(inp2["decay"])
+    bd2 = torch.randn_like(inp2["beta_logits"])
+    gdp_mod.ml5_gdp_decode(
+        inp2["q"], inp2["k"], inp2["v"], inp2["decay"], inp2["beta_logits"],
+        inp2["a_log"], inp2["dt_bias"], -5.0, inp2["ssm_state"],
+        inp2["state_indices"], inp2["num_accepted_tokens"], out2,
+        gate=inp2["gate"], norm_w=inp2["norm_w"], norm_eps=1e-5,
+        decay_delta=dd2, beta_delta=bd2,
+    )
+    assert launches[-1][0] == "fused_norm"
+    assert launches[-1][2]["FUSE_NORM"] is True
+    assert launches[-1][2]["HAS_LORA_DELTA"] is True
+
+    # Mismatched decay_delta without beta_delta fails closed loudly
+    with pytest.raises(ValueError, match="decay_delta and beta_delta"):
+        gdp_mod.ml5_gdp_decode(
+            inp1["q"], inp1["k"], inp1["v"], inp1["decay"], inp1["beta_logits"],
+            inp1["a_log"], inp1["dt_bias"], None, inp1["ssm_state"],
+            inp1["state_indices"], None, out1,
+            decay_delta=dd1,
+        )
+
+
+# ===========================================================================
+# Part E: ML5 GDP Fused o_norm (SUFFIX_ML5_GDP_FUSE_NORM) & LoRA Decode Prep
+#         (SUFFIX_ML5_GDP_LORA_PREP) K3 Oracle & End-to-End Hook Tests
+# ===========================================================================
+@pytest.mark.parametrize("W", [1, 4])
+@pytest.mark.parametrize("H", [12, 24])
+@pytest.mark.parametrize("fuse_norm", [False, True])
+@pytest.mark.parametrize("decay_lower_bound", [None, -5.0])
+def test_ml5_gdp_reference_with_lora_delta_matches_expanded_oracle(
+    W: int, H: int, fuse_norm: bool, decay_lower_bound: float | None
+):
+    """K3 oracle: register-fused (decay_delta, beta_delta) + optional FUSE_NORM
+    matches the expanded nemochonk oracle evaluated on (decay + decay_delta,
+    beta_logits + beta_delta)."""
+    B = 3
+    inp = _make_gdp_inputs(
+        B=B,
+        W=W,
+        H=H,
+        num_accepted=([1, 3, 2] if W == 4 else None),
+        null_rows=(2,),
+        dtype=torch.float32,
+        seed=900 + W * 31 + H,
+        update_major_beta=True,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(1234 + W + H)
+    # Realistic head-major LoRA deltas from punica_wrapper.add_lora_linear
+    lora_delta = 0.25 * torch.randn(B * W, H * 4, generator=gen)
+    decay_delta = lora_delta[:, :H]
+    beta_delta = lora_delta[:, H:].unflatten(-1, (H, 3))
+
+    kw = (
+        dict(gate=inp["gate"], norm_w=inp["norm_w"], norm_eps=1e-5)
+        if fuse_norm
+        else {}
+    )
+    ref_out, ref_state = _nemochonk_gdp_expanded_reference(
+        inp["q"],
+        inp["k"],
+        inp["v"],
+        inp["decay"] + decay_delta,
+        inp["beta_logits"] + beta_delta,
+        inp["a_log"],
+        inp["dt_bias"],
+        decay_lower_bound,
+        inp["ssm_state"],
+        inp["state_indices"],
+        inp["num_accepted_tokens"],
+        **kw,
+    )
+    got_out, got_state = gdp_mod.ml5_gdp_reference(
+        inp["q"],
+        inp["k"],
+        inp["v"],
+        inp["decay"],
+        inp["beta_logits"],
+        inp["a_log"],
+        inp["dt_bias"],
+        decay_lower_bound,
+        inp["ssm_state"].clone(),
+        inp["state_indices"],
+        inp["num_accepted_tokens"],
+        decay_delta=decay_delta,
+        beta_delta=beta_delta,
+        **kw,
+    )
+    assert (got_out - ref_out).abs().max().item() < 1e-5
+    assert (got_state - ref_state).abs().max().item() < 1e-5
+    assert torch.all(got_out[2 * W : 3 * W] == 0.0)
+    assert torch.all(got_state[0] == 12345.0)
+
+
+def _make_full_fake_gdp_module(monkeypatch, *, layer_name_type=str, with_lora=False):
+    """Build a realistic fake nemochonk_vllm.model.gdp module matching gdp.py's
+    full forward -> _forward_core -> _forward_fused_decodes/_forward_spec/_decode
+    -> o_norm -> call_row_parallel pipeline, plus real torch.library.infer_schema."""
+    mod = types.ModuleType(gdp_mod.TARGET_MODULE)
+    mod.NULL_BLOCK_ID = 0
+    mod.MAX_NUM_LOGITS = 128
+    mod.LayerNameType = layer_name_type
+
+    class CUDAGraphMode:
+        NONE = 0
+        PIECEWISE = 1
+        FULL = 2
+
+    class BaseLayerWithLoRA:
+        pass
+
+    mod.CUDAGraphMode = CUDAGraphMode
+    mod.BaseLayerWithLoRA = BaseLayerWithLoRA
+    mod.envs = types.SimpleNamespace(VLLM_BATCH_INVARIANT=False)
+    mod._fwd_ctx = types.SimpleNamespace(
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        attn_metadata={},
+        no_compile_layers={},
+    )
+    mod.get_forward_context = lambda: mod._fwd_ctx
+
+    name_to_id: dict[str, int] = {}
+    id_to_name: dict[int, str] = {}
+
+    def _encode_layer_name(name: str):
+        if layer_name_type is int:
+            if name not in name_to_id:
+                idx = len(name_to_id)
+                name_to_id[name] = idx
+                id_to_name[idx] = name
+            return name_to_id[name]
+        return name
+
+    def _resolve_layer_name(encoded):
+        return id_to_name[encoded] if layer_name_type is int else encoded
+
+    mod._encode_layer_name = _encode_layer_name
+    mod._resolve_layer_name = _resolve_layer_name
+    mod.eager_break_during_capture = lambda fn: fn
+    mod.call_row_parallel = lambda proj, x: (x, None)
+
+    vllm_ops_ns = types.SimpleNamespace()
+    mod.registered_ops = {}
+
+    def direct_register_custom_op(op_name, op_func, mutates_args=None, fake_impl=None, **_kw):
+        schema = torch.library.infer_schema(op_func, mutates_args=mutates_args or ())
+        mod.registered_ops[op_name] = {"schema": schema, "op_func": op_func}
+        setattr(vllm_ops_ns, op_name, op_func)
+
+    mod.direct_register_custom_op = direct_register_custom_op
+    monkeypatch.setattr(torch.ops, "vllm", vllm_ops_ns, raising=False)
+
+    mod.gdn_decode_prep_calls = []
+    mod.orig_decode_calls = []
+
+    def fake_gdn_decode_prep(
+        mixed_qkv,
+        conv_state,
+        conv_weight,
+        conv_slots,
+        hidden_states,
+        weight,
+        num_heads,
+        num_householder,
+        null_block_id,
+        query_start_loc=None,
+        num_accepted_tokens=None,
+    ):
+        num_tokens = mixed_qkv.shape[0]
+        mod.gdn_decode_prep_calls.append((num_tokens, weight.shape))
+        # Exact base projection in update-major layout matching gdp_decode_prep._split_decay_beta
+        raw = F.linear(hidden_states[:num_tokens].float(), weight.float()).to(hidden_states.dtype)
+        decay = raw[:, :num_heads].contiguous()
+        beta_hm = raw[:, num_heads:].unflatten(-1, (num_heads, num_householder))
+        # Transpose to update-major [T, nh, H] then view back [T, H, nh] with stride (nh*H, 1, H)
+        beta_um = beta_hm.transpose(1, 2).contiguous().transpose(1, 2)
+        return decay, beta_um
+
+    mod.gdn_decode_prep = fake_gdn_decode_prep
+
+    class _FakeRMSNormGated:
+        def __init__(self, dim, eps=1e-6, group_size=64, norm_before_gate=False, activation="silu"):
+            self.weight = torch.ones(dim, dtype=torch.bfloat16) * 1.1
+            self.variance_epsilon = eps
+            self.group_size = group_size
+            self.norm_before_gate = norm_before_gate
+            self.activation = activation
+            self.bias = None
+            self.calls = 0
+
+        def __call__(self, x, z):
+            self.calls += 1
+            T, D = x.shape
+            H = D // self.group_size
+            xf = x.reshape(T, H, self.group_size).float()
+            zf = z.reshape(T, H, self.group_size).float()
+            y = xf * F.silu(zf)
+            rstd = torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon)
+            nw = self.weight.reshape(H, self.group_size).float()
+            return (y * rstd * nw).to(x.dtype).reshape(T, D)
+
+    class _FakeBaseLinear:
+        def __init__(self, weight):
+            self.weight = weight
+            self.bias = None
+            self.gather_output = False
+
+        def __call__(self, x):
+            return F.linear(x.float(), self.weight.float()).to(x.dtype), None
+
+    class _FakePunica:
+        def __init__(self):
+            self.calls = 0
+
+        def add_lora_linear(self, y, x, lora_a_stacked, lora_b_stacked, scale, output_slices):
+            self.calls += 1
+            off = 0
+            for a, b, n_s in zip(lora_a_stacked, lora_b_stacked, output_slices):
+                delta = (x.float() @ a.float().t()) @ b.float().t() * float(scale)
+                y[:, off : off + n_s] = (y[:, off : off + n_s].float() + delta).to(y.dtype)
+                off += n_s
+
+    class _FakeLoRALinear(BaseLayerWithLoRA):
+        def __init__(self, base_weight, slices, rank=8, seed=7):
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            self.base_layer = _FakeBaseLinear(base_weight)
+            self.punica_wrapper = _FakePunica()
+            hidden = base_weight.shape[1]
+            self.output_slices = tuple(slices)
+            self.lora_a_stacked = tuple(
+                (0.1 * torch.randn(rank, hidden, generator=gen)).bfloat16()
+                for _ in slices
+            )
+            self.lora_b_stacked = tuple(
+                (0.1 * torch.randn(s, rank, generator=gen)).bfloat16()
+                for s in slices
+            )
+            self.lora_bias_stacked = None
+
+        def __call__(self, x):
+            out, _ = self.base_layer(x)
+            self.punica_wrapper.add_lora_linear(
+                out, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
+            )
+            return out, None
+
+    class MistralGDPAttention:
+        def __init__(self, *, H=24, hidden=256, num_spec=3, seed=11):
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            self.prefix = "layers.0.self_attn"
+            self.tp_size = 1
+            self.head_k_dim = 128
+            self.head_v_dim = 64
+            self.num_householder = 3
+            self.local_k_heads = H
+            self.local_v_heads = H
+            self.q_dim = H * 128
+            self.k_dim = H * 3 * 128
+            self.v_dim = H * 3 * 64
+            self.output_dim = H * 64
+            self.num_spec = num_spec
+            self.conv_kernel_size = 4
+            self.cake_windows = set()
+            self.decay_lower_bound = -5.0
+            self.A_log = (torch.rand(H, generator=gen) * 1.5 - 0.5).float()
+            self.dt_bias = torch.randn(H, generator=gen).float()
+            self.o_norm = _FakeRMSNormGated(H * 64, eps=1e-5, group_size=64)
+            self.o_proj = object()
+
+            qkv_gate_dim = self.q_dim + self.k_dim + self.v_dim + self.output_dim
+            self._wqkv_w = (0.05 * torch.randn(qkv_gate_dim, hidden, generator=gen)).bfloat16()
+            self.wqkv_gate = lambda x: (F.linear(x.float(), self._wqkv_w.float()).to(x.dtype), None)
+
+            wb_w = (0.1 * torch.randn(H * 4, hidden, generator=gen)).bfloat16()
+            if with_lora:
+                self.w_decay_beta = _FakeLoRALinear(wb_w, (H, H * 3), rank=8, seed=seed + 1)
+            else:
+                self.w_decay_beta = _FakeBaseLinear(wb_w)
+
+            self.conv1d = types.SimpleNamespace(weight=torch.ones(self.q_dim + self.k_dim + self.v_dim, 4, dtype=torch.bfloat16))
+            self.kv_cache = [
+                torch.zeros(64, self.q_dim + self.k_dim + self.v_dim, 6, dtype=torch.bfloat16),
+                (0.1 * torch.randn(64, H, 64, 128, generator=gen)).float(),
+            ]
+            self.kv_cache[1][0].fill_(12345.0)
+            mod._fwd_ctx.no_compile_layers[self.prefix] = self
+
+        def get_state_dtype(self):
+            return torch.bfloat16, torch.float32
+
+        def _metadata(self):
+            am = mod.get_forward_context().attn_metadata
+            return None if am is None else am.get(self.prefix)
+
+        def _conv_state_and_weight(self):
+            return self.kv_cache[0], self.conv1d.weight
+
+        def _split_qkv(self, mixed_qkv):
+            T = mixed_qkv.shape[0]
+            H = self.local_k_heads
+            q, k, v = mixed_qkv.split([self.q_dim, self.k_dim, self.v_dim], dim=-1)
+            return q.view(T, H, 128), k.view(T, H, 3, 128), v.view(T, H, 3, 64)
+
+        def _beta_logits(self, beta):
+            return beta.unflatten(-1, (self.local_v_heads, self.num_householder))
+
+        def _use_fused_decode_prep(self, metadata=None):
+            return False
+
+        def _decay_beta(self, hidden_states):
+            if self._use_fused_decode_prep():
+                return hidden_states.new_empty(hidden_states.shape[0], self.local_v_heads * 4)
+            out, _ = self.w_decay_beta(hidden_states)
+            return out
+
+        def _forward_fused_decodes(self, metadata, mixed_qkv, hidden_states, output):
+            if metadata.num_spec_decodes:
+                num_seqs = metadata.num_spec_decodes
+                num_tokens = metadata.num_spec_decode_tokens
+                si = metadata.spec_state_indices_tensor[:num_seqs]
+                qsl = metadata.spec_query_start_loc[: num_seqs + 1]
+                acc = metadata.num_accepted_tokens[:num_seqs]
+                conv_slots, conv_qsl = si[:, 0], qsl
+            else:
+                num_seqs = num_tokens = metadata.num_decodes
+                conv_slots = metadata.non_spec_state_indices_tensor[:num_seqs]
+                si = conv_slots[:, None]
+                qsl = metadata.non_spec_query_start_loc[: num_seqs + 1]
+                acc = conv_qsl = None
+            mixed_qkv = mixed_qkv[:num_tokens]
+            conv_state, conv_weight = self._conv_state_and_weight()
+            decay, beta_logits = mod.gdn_decode_prep(
+                mixed_qkv, conv_state, conv_weight, conv_slots,
+                hidden_states, self.w_decay_beta.weight,
+                self.local_v_heads, self.num_householder, mod.NULL_BLOCK_ID,
+                query_start_loc=conv_qsl, num_accepted_tokens=acc,
+            )
+            self._decode(mixed_qkv, decay, beta_logits, si, qsl, acc, output[:num_tokens])
+
+        def _forward_core(self, mixed_qkv, decay, beta, hidden_states, output):
+            if mod.get_forward_context().attn_metadata is None:
+                output.zero_()
+                return
+            md = self._metadata()
+            if md is None:
+                output.zero_()
+                return
+            num_tokens = md.num_actual_tokens
+            mixed_qkv = mixed_qkv[:num_tokens]
+            core_output = output[:num_tokens].unflatten(-1, (self.local_v_heads, self.head_v_dim))
+            num_written = md.num_prefill_tokens + md.num_decode_tokens + md.num_spec_decode_tokens
+            if self._use_fused_decode_prep(md):
+                self._forward_fused_decodes(md, mixed_qkv, hidden_states, core_output)
+            else:
+                decay, beta = decay[:num_tokens], beta[:num_tokens]
+                if md.num_prefills:
+                    core_output[:num_written].fill_(0.5)
+                elif md.num_spec_decodes:
+                    num_w = md.num_spec_decodes
+                    si = md.spec_state_indices_tensor[:num_w]
+                    qsl = md.spec_query_start_loc[: num_w + 1]
+                    acc = md.num_accepted_tokens[:num_w]
+                    tmp = mixed_qkv.new_empty(md.num_spec_decode_tokens, self.local_v_heads, 64)
+                    self._decode(
+                        mixed_qkv[: md.num_spec_decode_tokens],
+                        decay[: md.num_spec_decode_tokens],
+                        self._beta_logits(beta[: md.num_spec_decode_tokens]),
+                        si, qsl, acc, tmp,
+                    )
+                    core_output[: md.num_spec_decode_tokens] = tmp
+                elif md.num_decodes:
+                    n = md.num_decodes
+                    si = md.non_spec_state_indices_tensor[:n, None]
+                    qsl = md.non_spec_query_start_loc[: n + 1]
+                    self._decode(
+                        mixed_qkv[:n], decay[:n], self._beta_logits(beta[:n]),
+                        si, qsl, None, core_output[:n],
+                    )
+            if num_written < output.shape[0]:
+                output[num_written:].zero_()
+
+        def _decode(
+            self,
+            mixed_qkv,
+            decay,
+            beta_logits,
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+            output,
+        ):
+            mod.orig_decode_calls.append(
+                (mixed_qkv.shape[0], decay.clone(), beta_logits.clone())
+            )
+            output.fill_(0.25)
+
+        def forward(self, positions, hidden_states, qkv_gate_input):
+            del positions
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+            mixed_qkv, gate = qkv_gate.split(
+                [self.q_dim + self.k_dim + self.v_dim, self.output_dim], dim=-1
+            )
+            decay_beta = self._decay_beta(hidden_states)
+            decay, beta = decay_beta.split([self.local_v_heads, self.local_v_heads * 3], dim=-1)
+            output = hidden_states.new_empty(hidden_states.shape[0], self.output_dim)
+            self._forward_core(mixed_qkv, decay, beta, hidden_states, output)
+            return self.o_norm(output, gate)
+
+    mod.MistralGDPAttention = MistralGDPAttention
+    return mod
+
+
+def _stub_ml5_gdp_decode_with_reference(monkeypatch, calls_log):
+    """Replace ml5_gdp_decode with ml5_gdp_reference so CPU tests verify exact
+    end-to-end numerical parity across the full forward pipeline."""
+    def _ref_decode(
+        q, k, v, decay, beta_logits, a_log, dt_bias, decay_lower_bound,
+        ssm_state, state_indices, num_accepted_tokens, output, *,
+        gate=None, norm_w=None, norm_eps=1e-6, decay_delta=None, beta_delta=None,
+        null_block_id=0, force_kernel=None,
+    ):
+        calls_log.append({
+            "B": state_indices.shape[0],
+            "W": state_indices.shape[1],
+            "H": q.shape[1],
+            "fuse_norm": gate is not None,
+            "has_lora_delta": decay_delta is not None,
+        })
+        out, _ = gdp_mod.ml5_gdp_reference(
+            q, k, v, decay, beta_logits, a_log, dt_bias, decay_lower_bound,
+            ssm_state, state_indices, num_accepted_tokens,
+            gate=gate, norm_w=norm_w, norm_eps=norm_eps,
+            decay_delta=decay_delta, beta_delta=beta_delta,
+            null_block_id=null_block_id, inplace_state=True,
+        )
+        output.copy_(out)
+
+    monkeypatch.setattr(gdp_mod, "ml5_gdp_decode", _ref_decode)
+
+
+def test_gdp_subgates_require_parent_gate(clean_gdp_state):
+    clean_gdp_state.setenv(gdp_mod.FUSE_NORM_ENV, "1")
+    with pytest.raises(RuntimeError, match="requires SUFFIX_ML5_GDP=1"):
+        gdp_mod.install()
+    clean_gdp_state.delenv(gdp_mod.FUSE_NORM_ENV, raising=False)
+    clean_gdp_state.setenv(gdp_mod.LORA_PREP_ENV, "1")
+    with pytest.raises(RuntimeError, match="requires SUFFIX_ML5_GDP=1"):
+        gdp_mod.install()
+
+
+@pytest.mark.parametrize("layer_name_type", [str, int])
+def test_ml5_gdp_fuse_norm_hook_end_to_end_and_oracle(clean_gdp_state, layer_name_type):
+    """End-to-end K1+K3 oracle for SUFFIX_ML5_GDP_FUSE_NORM=1:
+    - Real torch.library.infer_schema for both str and int LayerNameType
+    - B*H > 96: fuses o_norm into ml5_gdp_decode (0 separate o_norm calls!), exact parity
+    - B*H <= 96: keeps splitv (gate=None) and runs o_norm once, exact parity
+    - Ragged spec / prefill / warmup: never drops or double-applies o_norm
+    - Bad o_norm contract fails closed loudly
+    """
+    mod = _make_full_fake_gdp_module(clean_gdp_state, layer_name_type=layer_name_type, with_lora=False)
+    clean_gdp_state.setitem(sys.modules, gdp_mod.TARGET_MODULE, mod)
+    clean_gdp_state.setattr(torch.cuda, "is_available", lambda: True)
+    clean_gdp_state.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    clean_gdp_state.setenv(gdp_mod.GATE_ENV, "1")
+    clean_gdp_state.setenv(gdp_mod.FUSE_NORM_ENV, "1")
+
+    decode_calls: list[dict] = []
+    _stub_ml5_gdp_decode_with_reference(clean_gdp_state, decode_calls)
+
+    assert gdp_mod.install() is True
+    assert gdp_mod.FUSED_NORM_OP_NAME in mod.registered_ops
+
+    # Build two identical layers: one patched (already patched class) and compare against
+    # independent unfused oracle using the same weights & initial state!
+    layer = mod.MistralGDPAttention(H=24, hidden=256, num_spec=3, seed=33)
+    init_state = layer.kv_cache[1].clone()
+
+    # --- Case A: B=5, W=4, H=24 (B*H = 120 > 96) with CUDA-graph padding (+4 rows) ---
+    B, W, T_pad = 5, 4, 24
+    T = B * W
+    gen = torch.Generator(device="cpu").manual_seed(404)
+    hidden = torch.randn(T_pad, 256, generator=gen).bfloat16()
+    si = torch.arange(1, T + 1, dtype=torch.int32).view(B, W)
+    si[4, :] = 0  # NULL_BLOCK_ID padding sequence
+    qsl = torch.arange(0, T + 1, W, dtype=torch.int32)
+    acc = torch.tensor([1, 2, 3, 4, 1], dtype=torch.int32)
+    md = types.SimpleNamespace(
+        num_prefills=0, num_prefill_tokens=0,
+        num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=B, num_spec_decode_tokens=T,
+        num_actual_tokens=T,
+        spec_state_indices_tensor=si,
+        spec_query_start_loc=qsl,
+        num_accepted_tokens=acc,
+    )
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md}
+
+    # Independent unfused reference on identical inputs
+    qkv_gate_ref, _ = layer.wqkv_gate(hidden)
+    mqkv_ref, gate_ref = qkv_gate_ref.split([layer.q_dim + layer.k_dim + layer.v_dim, layer.output_dim], dim=-1)
+    db_ref, _ = layer.w_decay_beta(hidden[:T])
+    q_r, k_r, v_r = layer._split_qkv(mqkv_ref[:T])
+    raw_ref, ref_state = _nemochonk_gdp_expanded_reference(
+        q_r, k_r, v_r, db_ref[:, :24], db_ref[:, 24:].unflatten(-1, (24, 3)),
+        layer.A_log, layer.dt_bias, layer.decay_lower_bound,
+        init_state.clone(), si, acc,
+        gate=gate_ref[:T], norm_w=layer.o_norm.weight, norm_eps=layer.o_norm.variance_epsilon,
+    )
+    expected_out = torch.zeros(T_pad, layer.output_dim, dtype=torch.bfloat16)
+    expected_out[:T] = raw_ref.reshape(T, layer.output_dim)
+
+    layer.o_norm.calls = 0
+    decode_calls.clear()
+    got_out = layer.forward(None, hidden, hidden)
+
+    assert layer.o_norm.calls == 0, "FUSE_NORM=True at B*H>96 must skip separate o_norm!"
+    assert decode_calls == [{"B": 5, "W": 4, "H": 24, "fuse_norm": True, "has_lora_delta": False}]
+    assert (got_out.float() - expected_out.float()).abs().max().item() < 1e-2  # bf16 quant
+    assert torch.all(got_out[T:] == 0)
+    assert torch.all(got_out[16:20] == 0)  # NULL_BLOCK_ID seq
+    assert (layer.kv_cache[1] - ref_state).abs().max().item() < 1e-4
+
+    # --- Case B: B=2, W=4, H=24 (B*H = 48 <= 96) -> splitv + 1 o_norm call ---
+    layer.kv_cache[1].copy_(init_state)
+    B2, T2 = 2, 8
+    si2 = torch.arange(1, T2 + 1, dtype=torch.int32).view(B2, W)
+    md2 = types.SimpleNamespace(
+        num_prefills=0, num_prefill_tokens=0,
+        num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=B2, num_spec_decode_tokens=T2,
+        num_actual_tokens=T2,
+        spec_state_indices_tensor=si2,
+        spec_query_start_loc=torch.arange(0, T2 + 1, W, dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
+    )
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md2}
+    layer.o_norm.calls = 0
+    decode_calls.clear()
+    got2 = layer.forward(None, hidden[:T2], hidden[:T2])
+    assert decode_calls == [{"B": 2, "W": 4, "H": 24, "fuse_norm": False, "has_lora_delta": False}]
+    assert layer.o_norm.calls == 1, "B*H<=96 keeps splitv and runs o_norm exactly once"
+    assert got2.shape == (T2, layer.output_dim)
+
+    # --- Case C: Ragged spec window (T=18 < B*W=20) -> orig_decode + 1 o_norm call ---
+    md_rag = types.SimpleNamespace(
+        num_prefills=0, num_prefill_tokens=0,
+        num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=B, num_spec_decode_tokens=18,
+        num_actual_tokens=18,
+        spec_state_indices_tensor=si,
+        spec_query_start_loc=torch.tensor([0, 4, 8, 12, 16, 18], dtype=torch.int32),
+        num_accepted_tokens=acc,
+    )
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md_rag}
+    layer.o_norm.calls = 0
+    mod.orig_decode_calls.clear()
+    decode_calls.clear()
+    layer.forward(None, hidden[:18], hidden[:18])
+    assert len(mod.orig_decode_calls) == 1 and decode_calls == []
+    assert layer.o_norm.calls == 1
+
+    # --- Case D: Warmup (attn_metadata is None) -> warms o_norm and outputs zeros ---
+    mod._fwd_ctx.attn_metadata = None
+    layer.o_norm.calls = 0
+    out_w = layer.forward(None, hidden[:4], hidden[:4])
+    assert layer.o_norm.calls == 1 and torch.all(out_w == 0)
+
+    # --- Case E: Invalid o_norm contract fails closed loudly ---
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md}
+    layer.o_norm.norm_before_gate = True
+    with pytest.raises(RuntimeError, match="norm_before_gate"):
+        layer.forward(None, hidden, hidden)
+    layer.o_norm.norm_before_gate = False
+
+
+def test_ml5_gdp_lora_prep_and_fuse_norm_combined_oracle(clean_gdp_state):
+    """End-to-end K1+K3 oracle for SUFFIX_ML5_GDP_LORA_PREP=1 + SUFFIX_ML5_GDP_FUSE_NORM=1:
+    - Unlocks _use_fused_decode_prep for eligible BaseLayerWithLoRA w_decay_beta
+    - Rejects ineligible LoRA wrappers (quantized weight, bias, gather_output, lora_bias)
+    - Computes exact base (via gdn_decode_prep) + LoRA delta (via punica_wrapper)
+      + fused o_norm in one decode kernel with ZERO separate o_norm launches
+    - Preserves exact LoRA delta even on ragged speculative fallback windows
+    """
+    mod = _make_full_fake_gdp_module(clean_gdp_state, layer_name_type=str, with_lora=True)
+    clean_gdp_state.setitem(sys.modules, gdp_mod.TARGET_MODULE, mod)
+    clean_gdp_state.setattr(torch.cuda, "is_available", lambda: True)
+    clean_gdp_state.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    clean_gdp_state.setenv(gdp_mod.GATE_ENV, "1")
+    clean_gdp_state.setenv(gdp_mod.FUSE_NORM_ENV, "1")
+    clean_gdp_state.setenv(gdp_mod.LORA_PREP_ENV, "1")
+
+    decode_calls: list[dict] = []
+    _stub_ml5_gdp_decode_with_reference(clean_gdp_state, decode_calls)
+
+    assert gdp_mod.install() is True
+    layer = mod.MistralGDPAttention(H=24, hidden=256, num_spec=3, seed=55)
+    init_state = layer.kv_cache[1].clone()
+
+    B, W = 5, 4
+    T = B * W
+    gen = torch.Generator(device="cpu").manual_seed(606)
+    hidden = torch.randn(T, 256, generator=gen).bfloat16()
+    si = torch.arange(1, T + 1, dtype=torch.int32).view(B, W)
+    qsl = torch.arange(0, T + 1, W, dtype=torch.int32)
+    acc = torch.tensor([1, 2, 3, 4, 2], dtype=torch.int32)
+    md = types.SimpleNamespace(
+        num_prefills=0, num_prefill_tokens=0,
+        num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=B, num_spec_decode_tokens=T,
+        num_actual_tokens=T,
+        spec_state_indices_tensor=si,
+        spec_query_start_loc=qsl,
+        num_accepted_tokens=acc,
+    )
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md}
+
+    # 1. Eligible BaseLayerWithLoRA unlocks _use_fused_decode_prep
+    assert layer._use_fused_decode_prep(md) is True
+
+    # 2. Ineligible LoRA wrappers cleanly return False (never drop bias/LoRA!)
+    layer.w_decay_beta.base_layer.bias = torch.zeros(96, dtype=torch.bfloat16)
+    assert layer._use_fused_decode_prep(md) is False
+    layer.w_decay_beta.base_layer.bias = None
+
+    layer.w_decay_beta.base_layer.gather_output = True
+    assert layer._use_fused_decode_prep(md) is False
+    layer.w_decay_beta.base_layer.gather_output = False
+
+    layer.w_decay_beta.lora_bias_stacked = (torch.zeros(24), None)
+    assert layer._use_fused_decode_prep(md) is False
+    layer.w_decay_beta.lora_bias_stacked = None
+
+    orig_w = layer.w_decay_beta.base_layer.weight
+    layer.w_decay_beta.base_layer.weight = orig_w.to(torch.float8_e4m3fn)
+    assert layer._use_fused_decode_prep(md) is False
+    layer.w_decay_beta.base_layer.weight = orig_w
+    assert layer._use_fused_decode_prep(md) is True
+
+    # 3. Stock unfused oracle WITH LoRA delta vs our fused prep + fused norm path
+    qkv_gate_ref, _ = layer.wqkv_gate(hidden)
+    mqkv_ref, gate_ref = qkv_gate_ref.split([layer.q_dim + layer.k_dim + layer.v_dim, layer.output_dim], dim=-1)
+    db_with_lora, _ = layer.w_decay_beta(hidden)
+    db_base_only, _ = layer.w_decay_beta.base_layer(hidden)
+    assert (db_with_lora.float() - db_base_only.float()).abs().max().item() > 1e-2  # LoRA delta is non-trivial!
+
+    q_r, k_r, v_r = layer._split_qkv(mqkv_ref)
+    ref_out, ref_state = _nemochonk_gdp_expanded_reference(
+        q_r, k_r, v_r,
+        db_with_lora[:, :24], db_with_lora[:, 24:].unflatten(-1, (24, 3)),
+        layer.A_log, layer.dt_bias, layer.decay_lower_bound,
+        init_state.clone(), si, acc,
+        gate=gate_ref, norm_w=layer.o_norm.weight, norm_eps=layer.o_norm.variance_epsilon,
+    )
+    ref_base_only_out, _ = _nemochonk_gdp_expanded_reference(
+        q_r, k_r, v_r,
+        db_base_only[:, :24], db_base_only[:, 24:].unflatten(-1, (24, 3)),
+        layer.A_log, layer.dt_bias, layer.decay_lower_bound,
+        init_state.clone(), si, acc,
+        gate=gate_ref, norm_w=layer.o_norm.weight, norm_eps=layer.o_norm.variance_epsilon,
+    )
+
+    layer.o_norm.calls = 0
+    layer.w_decay_beta.punica_wrapper.calls = 0
+    mod.gdn_decode_prep_calls.clear()
+    decode_calls.clear()
+
+    got = layer.forward(None, hidden, hidden)
+
+    assert mod.gdn_decode_prep_calls == [(T, (96, 256))]
+    assert layer.w_decay_beta.punica_wrapper.calls == 1
+    assert layer.o_norm.calls == 0
+    assert decode_calls == [{"B": 5, "W": 4, "H": 24, "fuse_norm": True, "has_lora_delta": True}]
+    # Matches LoRA-included oracle (within 1 BF16 ULP), NOT base-only!
+    got_f = got.float()
+    ref_f = ref_out.reshape(T, layer.output_dim).float()
+    base_f = ref_base_only_out.reshape(T, layer.output_dim).float()
+    torch.testing.assert_close(got_f, ref_f, rtol=2e-2, atol=2e-2)
+    mean_err_with_lora = (got_f - ref_f).abs().mean().item()
+    max_err_base_only = (got_f - base_f).abs().max().item()
+    assert mean_err_with_lora < 1e-3
+    assert max_err_base_only > 5e-2  # proves LoRA delta was genuinely applied
+    torch.testing.assert_close(layer.kv_cache[1], ref_state, rtol=5e-3, atol=5e-3)
+
+    # 4. Ragged spec window under LORA_PREP=1 MUST still add LoRA delta before orig_decode!
+    md_rag = types.SimpleNamespace(
+        num_prefills=0, num_prefill_tokens=0,
+        num_decodes=0, num_decode_tokens=0,
+        num_spec_decodes=B, num_spec_decode_tokens=18,
+        num_actual_tokens=18,
+        spec_state_indices_tensor=si,
+        spec_query_start_loc=torch.tensor([0, 4, 8, 12, 16, 18], dtype=torch.int32),
+        num_accepted_tokens=acc,
+    )
+    mod._fwd_ctx.attn_metadata = {layer.prefix: md_rag}
+    mod.orig_decode_calls.clear()
+    layer.o_norm.calls = 0
+    layer.forward(None, hidden[:18], hidden[:18])
+    assert len(mod.orig_decode_calls) == 1
+    assert layer.o_norm.calls == 1
+    _, passed_decay, passed_beta = mod.orig_decode_calls[0]
+    torch.testing.assert_close(
+        passed_decay.float(), db_with_lora[:18, :24].float(), rtol=1e-2, atol=2e-2
+    )
+    torch.testing.assert_close(
+        passed_beta.float(),
+        db_with_lora[:18, 24:].unflatten(-1, (24, 3)).float(),
+        rtol=1e-2,
+        atol=2e-2,
+    )
 

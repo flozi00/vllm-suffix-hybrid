@@ -852,6 +852,51 @@ def test_nvfp4_lm_head_high_m_dispatch_fallback_257_and_env_override(monkeypatch
             h.remove()
         err2 = capsys.readouterr().err
         assert "M<=64 -> NVFP4 decode GEMM, bf16/fp32 head_dtype" in err2
+
+        # 6d. GRAPH_MAX_M_ENV=256 logs high-M buckets and routes M=65..256 through replay()
+        monkeypatch.delenv(lh.BACKEND_ENV, raising=False)
+        monkeypatch.setenv(lh.GRAPH_MAX_M_ENV, "256")
+        fake.op_registry_oot.clear()
+        lh._state["armed"] = False
+        lh.register()
+        h = lh._state.pop("hook", None)
+        if h is not None:
+            h.remove()
+        err3 = capsys.readouterr().err
+        assert "graphs M<=256 (1..64 + buckets 80,96,128,160,192,240,256)" in err3
+
+        # Build bucketed 1..256 graphs on st and verify M in {65, 80, 200, 240, 256} hit replay()
+        cap_ms = lh.graph_capture_ms(256)
+        cap_bf16 = {m: FakeGraph(m, False) for m in cap_ms}
+        cap_f32 = {m: FakeGraph(m, True) for m in cap_ms}
+        st["max_m"] = 256
+        st["backend"] = [None] + ["ours"] * 64 + ["flashinfer"] * 192
+        st["gx"] = torch.zeros(256, k, dtype=torch.bfloat16)
+        st["gout"] = torch.empty(256, n, dtype=torch.bfloat16)
+        st["gout_f32"] = torch.empty(256, n, dtype=torch.float32)
+        st["graphs"] = [None] + [cap_bf16[lh.graph_bucket_for_m(m, 256)] for m in range(1, 257)]
+        st["graphs_f32"] = [None] + [cap_f32[lh.graph_bucket_for_m(m, 256)] for m in range(1, 257)]
+        st["graph_m"] = [0] + [lh.graph_bucket_for_m(m, 256) for m in range(1, 257)]
+        for m in (65, 80, 200, 240, 256):
+            xm = torch.randn(m, k, dtype=torch.bfloat16)
+            st["gx"].fill_(1e4)
+            events.clear()
+            got_bf16 = lm_head.quant_method.apply(lm_head, xm)
+            assert got_bf16.shape == (m, n) and events == [("replay", m, "flashinfer")]
+            assert lh.greedy_ok(xm @ w.t(), got_bf16)
+
+            st["gx"].fill_(1e4)
+            events.clear()
+            got_f32 = lp_f32._apply_head(lm_head, xm, None)
+            assert got_f32.shape == (m, n) and got_f32.dtype == torch.float32
+            assert events == [("replay", m, "flashinfer")]
+            assert lh.greedy_ok(xm @ w.t(), got_f32)
+        # Inside foreign capture at M=240 -> bypasses replay and runs directly
+        capturing["flag"] = True
+        events.clear()
+        lm_head.quant_method.apply(lm_head, torch.randn(240, k, dtype=torch.bfloat16))
+        assert events == [("run", 240, "flashinfer")]
+        capturing["flag"] = False
     finally:
         h = lh._state.pop("hook", None)
         if h is not None:

@@ -314,3 +314,178 @@ def test_load_oracle_passes_on_either_backend_contract(monkeypatch):
                              quant, lambda x: x @ w.t(), n_rows=128) for b in lh.BACKENDS}
     for r in res.values():
         assert r["plumb_rel"] <= lh.PLUMB_REL and r["m16"]["top1"] == 1.0
+
+
+@pytest.mark.parametrize("m", [0, 1, 16, 17, 64, 80, 240, 256])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_exact_rows_chunked_bit_parity_and_bounded_chunk_size(m, out_dtype):
+    """Chunked exact_rows preserves bit-identical FP32-accumulated math vs
+    unchunked (w[top].float() * x.float().unsqueeze(1)).sum(-1) while never
+    materializing more than EXACT_ROWS_CHUNK_M (16) rows at once."""
+    n, k, r = 512, 256, lh.RESCORE
+    gen = torch.Generator(device="cpu").manual_seed(1000 + m)
+    w = (torch.randn(n, k, generator=gen) * 0.02).bfloat16()
+    x = torch.randn(m, k, generator=gen).bfloat16()
+    top = torch.randint(0, n, (m, r), generator=gen)
+
+    # Track the largest batch slice indexed from w
+    max_chunk_rows = [0]
+
+    class _TrackedWeight:
+        def __init__(self, inner):
+            self._inner = inner
+            self.dtype = inner.dtype
+            self.device = inner.device
+            self.is_cuda = inner.is_cuda
+            self.shape = inner.shape
+
+        def __getitem__(self, idx):
+            max_chunk_rows[0] = max(max_chunk_rows[0], idx.shape[0])
+            return self._inner[idx]
+
+    got = lh.exact_rows(_TrackedWeight(w), top, x, out_dtype=out_dtype)
+    assert got.shape == (m, r) and got.dtype == out_dtype
+    if m == 0:
+        assert max_chunk_rows[0] == 0
+        return
+    assert max_chunk_rows[0] <= lh.EXACT_ROWS_CHUNK_M
+    want_acc = (w[top].float() * x.float().unsqueeze(1)).sum(-1)
+    want = want_acc if out_dtype == torch.float32 else want_acc.to(out_dtype)
+    assert torch.equal(got, want)
+    if out_dtype == torch.float32:
+        ref_f64 = (w[top].double() * x.double().unsqueeze(1)).sum(-1).float()
+        torch.testing.assert_close(got, ref_f64, rtol=1e-6, atol=1e-5)
+
+    # Empty R=0 (e.g. RESCORE=0) returns empty [M, 0] cleanly
+    got0 = lh.exact_rows(w, top[:, :0], x, out_dtype=out_dtype)
+    assert got0.shape == (m, 0) and got0.dtype == out_dtype
+
+
+def test_exact_rows_triton_kernel_ast_and_dispatch(monkeypatch):
+    """AST validity of _exact_rows_triton_kernel + env gate + grid/BLOCK_K selection."""
+    import ast
+
+    src = (ROOT / "suffix_hybrid" / "kernels" / "nvfp4_lm_head.py").read_text()
+    tree = ast.parse(src)
+    fn = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_exact_rows_triton_kernel"
+    )
+    assert len(fn.decorator_list) >= 1
+    ksrc = ast.unparse(fn)
+    assert "tl.int64" in ksrc
+    assert ".item(" not in ksrc and ".cpu(" not in ksrc and "synchronize(" not in ksrc
+    for sub in ast.walk(fn):
+        assert not isinstance(sub, ast.BoolOp), f"Python BoolOp in Triton kernel: {ast.unparse(sub)}"
+
+    monkeypatch.delenv(lh.TRITON_RESCORE_ENV, raising=False)
+    assert not lh.triton_rescore_on()
+    monkeypatch.setenv(lh.TRITON_RESCORE_ENV, "1")
+    assert lh.triton_rescore_on()
+
+    # Fake kernel launch verifies grid=(R, M), BLOCK_K=512, EVEN_K exactness
+    launches = []
+
+    class _FakeTritonKernel:
+        def __getitem__(self, grid):
+            def _call(*args, **kwargs):
+                launches.append((grid, kwargs))
+            return _call
+
+    monkeypatch.setattr(lh, "_HAS_TRITON", True)
+    monkeypatch.setattr(lh, "_exact_rows_triton_kernel", _FakeTritonKernel())
+    for k, want_bk, want_even in ((3072, 512, True), (2816, 512, False), (256, 256, True)):
+        w = torch.randn(128, k, dtype=torch.bfloat16)
+        x = torch.randn(240, k, dtype=torch.bfloat16)
+        top = torch.randint(0, 128, (240, 64))
+        out = lh._exact_rows_triton(w, top, x, torch.float32)
+        assert out.shape == (240, 64) and out.dtype == torch.float32
+        assert launches[-1] == ((64, 240), {"BLOCK_K": want_bk, "EVEN_K": want_even, "num_warps": 4})
+
+
+def test_graph_max_m_env_and_high_m_buckets(monkeypatch):
+    monkeypatch.delenv(lh.GRAPH_MAX_M_ENV, raising=False)
+    assert lh.graph_max_m_env() == 64
+    assert lh.high_m_graph_buckets(64) == []
+    assert lh.graph_capture_ms(64) == list(range(1, 65))
+
+    monkeypatch.setenv(lh.GRAPH_MAX_M_ENV, "256")
+    assert lh.graph_max_m_env() == 256
+    assert lh.high_m_graph_buckets(256) == [80, 96, 128, 160, 192, 240, 256]
+    cap256 = lh.graph_capture_ms(256)
+    assert len(cap256) == 64 + 7
+    assert cap256[:64] == list(range(1, 65))
+    assert cap256[64:] == [80, 96, 128, 160, 192, 240, 256]
+
+    assert lh.high_m_graph_buckets(128) == [80, 96, 128]
+    assert lh.high_m_graph_buckets(100) == [80, 96, 100]
+    assert lh.high_m_graph_buckets(32) == []
+
+    expected_buckets = {
+        1: 1, 64: 64, 65: 80, 80: 80, 81: 96, 96: 96,
+        97: 128, 128: 128, 129: 160, 160: 160, 161: 192, 192: 192,
+        193: 240, 240: 240, 241: 256, 256: 256,
+    }
+    for m, want in expected_buckets.items():
+        assert lh.graph_bucket_for_m(m, 256) == want
+
+    for bad in ("0", "257", "-1", "abc"):
+        monkeypatch.setenv(lh.GRAPH_MAX_M_ENV, bad)
+        with pytest.raises(ValueError, match="1..256"):
+            lh.graph_max_m_env()
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_bucketed_high_m_replay_zeroes_stale_padding_rows(out_dtype):
+    """Replaying a non-bucket M (e.g. 65 -> bucket 80, 200 -> bucket 240) MUST
+    zero gx[M:cap_m] so stale outlier rows cannot poison dynamic amax."""
+    n, k, graph_max_m = 256, 128, 256
+    w, _x, g_w, (quant, gemm) = _lm_problem(n=n, k=k, m=1, seed=99)
+
+    replayed_caps = []
+
+    class _BucketGraph:
+        def __init__(self, cap_m, is_f32):
+            self.cap_m = cap_m
+            self.is_f32 = is_f32
+
+        def replay(self):
+            replayed_caps.append(self.cap_m)
+            if self.is_f32:
+                lh.logits_nvfp4(
+                    st["gx"][:self.cap_m], w, g_w, quant, gemm,
+                    out_dtype=torch.float32, out_f32=st["gout_f32"][:self.cap_m],
+                )
+            else:
+                st["gout"][:self.cap_m].copy_(
+                    lh.logits_nvfp4(st["gx"][:self.cap_m], w, g_w, quant, gemm)
+                )
+
+    cap_ms = lh.graph_capture_ms(graph_max_m)
+    cap_bf16 = {m: _BucketGraph(m, False) for m in cap_ms}
+    cap_f32 = {m: _BucketGraph(m, True) for m in cap_ms}
+    graphs_bf16 = [None] + [cap_bf16[lh.graph_bucket_for_m(m, graph_max_m)] for m in range(1, graph_max_m + 1)]
+    graphs_f32 = [None] + [cap_f32[lh.graph_bucket_for_m(m, graph_max_m)] for m in range(1, graph_max_m + 1)]
+    graph_m = [0] + [lh.graph_bucket_for_m(m, graph_max_m) for m in range(1, graph_max_m + 1)]
+
+    st = {
+        "gx": torch.zeros(graph_max_m, k, dtype=torch.bfloat16),
+        "gout": torch.empty(graph_max_m, n, dtype=torch.bfloat16),
+        "gout_f32": torch.empty(graph_max_m, n, dtype=torch.float32),
+        "graphs": graphs_bf16,
+        "graphs_f32": graphs_f32,
+        "graph_m": graph_m,
+    }
+
+    for m, expected_cap in ((1, 1), (64, 64), (65, 80), (80, 80), (100, 128), (200, 240), (240, 240), (256, 256)):
+        # Poison the entire static input buffer with a huge outlier before replay!
+        st["gx"].fill_(1e4)
+        x = _lm_problem(n=n, k=k, m=m, seed=500 + m)[1]
+        replayed_caps.clear()
+        got = lh.replay(st, x, out_dtype=out_dtype)
+        assert replayed_caps == [expected_cap]
+        assert got.shape == (m, n) and got.dtype == out_dtype
+        if expected_cap > m:
+            assert torch.all(st["gx"][m:expected_cap] == 0)
+        want = lh.logits_nvfp4(x, w, g_w, quant, gemm, out_dtype=out_dtype)
+        assert torch.equal(got, want)

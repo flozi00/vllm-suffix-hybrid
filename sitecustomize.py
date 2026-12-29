@@ -365,12 +365,20 @@ if os.environ.get("SUFFIX_SM120_GATE_LINEAR", "").strip() == "1":
         raise SystemExit(f"suffix sm120 gate-linear installation failed: {exc}") from exc
 
 # 2. SM120 Householder-native GDP decode/MTP-verify + gdn_decode_prep unlock
-if os.environ.get("SUFFIX_ML5_GDP", "").strip() == "1":
+if (
+    os.environ.get("SUFFIX_ML5_GDP", "").strip() == "1"
+    or os.environ.get("SUFFIX_ML5_GDP_FUSE_NORM", "").strip() == "1"
+    or os.environ.get("SUFFIX_ML5_GDP_LORA_PREP", "").strip() == "1"
+):
     try:
         from suffix_hybrid.kernels.ml5_gdp import install as _ml5_gdp_install
         _ml5_gdp_install()
     except Exception as exc:
         raise SystemExit(f"[suffix ml5-gdp] installation failed: {exc}") from exc
+if os.environ.get("SUFFIX_ML5_GDP_FUSE_NORM", "").strip() == "1":
+    # Rewrites Dynamo-traced MistralGDPAttention.forward; disable AOT cache so a
+    # gate-off artifact cannot silently bypass fused o_norm.
+    os.environ["VLLM_USE_AOT_COMPILE"] = "0"
 
 # 3. SM120 fused Clamped-ReLU^2 + F8_128x4 MXFP8 quant for ClampedReLU2FeedForward
 if os.environ.get("SUFFIX_SM120_CLAMPED_RELU2_MXFP8", "").strip() == "1":

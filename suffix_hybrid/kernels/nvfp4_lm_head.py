@@ -85,6 +85,20 @@ import sys
 
 import numpy as np
 
+try:
+    from vllm.triton_utils import tl, triton
+
+    _HAS_TRITON = True
+except ImportError:
+    try:
+        import triton
+        import triton.language as tl
+
+        _HAS_TRITON = True
+    except ImportError:
+        triton = tl = None  # type: ignore[assignment]
+        _HAS_TRITON = False
+
 from suffix_hybrid.kernels.nvfp4_gemm import (
     PARAMS,
     dequant,
@@ -98,7 +112,11 @@ GATE = "SUFFIX_NVFP4_LMHEAD"
 MARKER = "[suffix nvfp4-lmhead]"
 FAMILY = "nvfp4_gemm"
 OXIDE_MAX_M = 64  # oxide / helion kernel limit (4 m16 tiles)
-GRAPH_MAX_M = 64  # per-M CUDA graph capture cap (M > 64 runs eager / in vLLM graph)
+GRAPH_MAX_M = 64  # default per-M CUDA graph capture cap (M > 64 runs eager / in vLLM graph)
+GRAPH_MAX_M_ENV = "SUFFIX_NVFP4_LMHEAD_GRAPH_MAX_M"  # 1..256 (default 64; >64 uses high-M buckets)
+HIGH_M_GRAPH_BUCKETS = (80, 96, 128, 160, 192, 240, 256)
+EXACT_ROWS_CHUNK_M = 16  # cap eager/chunked exact_rows FP32 temp (<=12.6 MB vs 188.7 MB at M=240)
+TRITON_RESCORE_ENV = "SUFFIX_NVFP4_LMHEAD_TRITON_RESCORE"  # "1" -> zero-temp fused Triton exact_rows
 MAX_M = 256  # default of MAX_M_ENV; M > OXIDE_MAX_M runs FlashInfer CUTLASS
 MAX_M_ENV = "SUFFIX_NVFP4_LMHEAD_MAX_M"  # 16..256 (default 256; 64 = pre-2026-12 cap)
 GRAPH_ENV = "SUFFIX_NVFP4_LMHEAD_GRAPH"  # "0" -> eager hot path
@@ -144,6 +162,127 @@ def flashinfer_tune_ms(max_m: int) -> list:
 
 def graph_on() -> bool:
     return os.environ.get(GRAPH_ENV, "1").strip() != "0"
+
+
+def graph_max_m_env() -> int:
+    """SUFFIX_NVFP4_LMHEAD_GRAPH_MAX_M (default 64): largest M covered by
+    captured CUDA graphs (1..64 exact per-M; 65..256 via HIGH_M_GRAPH_BUCKETS)."""
+    raw = os.environ.get(GRAPH_MAX_M_ENV, "").strip()
+    if not raw:
+        return GRAPH_MAX_M
+    if not raw.isdigit() or not 1 <= int(raw) <= MAX_M:
+        raise ValueError(f"{GRAPH_MAX_M_ENV}={raw!r}: need an integer in 1..{MAX_M}")
+    return int(raw)
+
+
+def high_m_graph_buckets(graph_max_m: int) -> list[int]:
+    """Bucket M sizes above GRAPH_MAX_M (64) captured up to graph_max_m."""
+    if graph_max_m <= GRAPH_MAX_M:
+        return []
+    return sorted(
+        {b for b in HIGH_M_GRAPH_BUCKETS if GRAPH_MAX_M < b <= graph_max_m}
+        | {graph_max_m}
+    )
+
+
+def graph_capture_ms(graph_max_m: int) -> list[int]:
+    """Exact M sizes captured at load: dense 1..min(graph_max_m, 64) plus
+    HIGH_M_GRAPH_BUCKETS up to graph_max_m."""
+    dense_cap = min(graph_max_m, GRAPH_MAX_M)
+    return list(range(1, dense_cap + 1)) + high_m_graph_buckets(graph_max_m)
+
+
+def graph_bucket_for_m(m: int, graph_max_m: int) -> int:
+    """Captured M size serving runtime batch ``m`` (1 <= m <= graph_max_m)."""
+    if not 1 <= m <= graph_max_m:
+        raise ValueError(f"M={m} out of graph range 1..{graph_max_m}")
+    if m <= GRAPH_MAX_M:
+        return m
+    for b in high_m_graph_buckets(graph_max_m):
+        if b >= m:
+            return b
+    return graph_max_m
+
+
+def triton_rescore_on() -> bool:
+    """SUFFIX_NVFP4_LMHEAD_TRITON_RESCORE=1 (default OFF): zero-temp fused
+    Triton kernel for exact_rows on CUDA."""
+    return os.environ.get(TRITON_RESCORE_ENV, "").strip() == "1"
+
+
+def _triton_jit(fn=None, **kwargs):
+    if _HAS_TRITON:
+        return triton.jit(fn, **kwargs) if fn is not None else triton.jit(**kwargs)
+    return fn if fn is not None else (lambda f: f)
+
+
+@_triton_jit
+def _exact_rows_triton_kernel(
+    w_ptr,
+    sw_n,
+    top_ptr,
+    st_m,
+    st_r,
+    x_ptr,
+    sx_m,
+    out_ptr,
+    so_m,
+    so_r,
+    K,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Fused zero-temp top-R rescore dot product: out[m, r] = sum_k w[top[m, r], k] * x[m, k]
+    with FP32 products and FP32 accumulation. Grid = (R, M) so all R candidates
+    of row m launch together and share x[m] in L2."""
+    r = tl.program_id(0).to(tl.int64)
+    m = tl.program_id(1).to(tl.int64)
+    row = tl.load(top_ptr + m * st_m + r * st_r).to(tl.int64)
+    w_base = w_ptr + row * sw_n
+    x_base = x_ptr + m * sx_m
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    offs = tl.arange(0, BLOCK_K)
+    for k0 in tl.range(0, K, BLOCK_K):
+        ks = k0 + offs
+        if EVEN_K:
+            wv = tl.load(w_base + ks).to(tl.float32)
+            xv = tl.load(x_base + ks).to(tl.float32)
+        else:
+            mask = ks < K
+            wv = tl.load(w_base + ks, mask=mask, other=0.0).to(tl.float32)
+            xv = tl.load(x_base + ks, mask=mask, other=0.0).to(tl.float32)
+        acc += wv * xv
+    val = tl.sum(acc, axis=0)
+    tl.store(out_ptr + m * so_m + r * so_r, val.to(out_ptr.dtype.element_ty))
+
+
+def _exact_rows_triton(w, top, x2, dst):
+    import torch
+
+    m, r = top.shape
+    k = w.shape[1]
+    out = torch.empty((m, r), dtype=dst, device=w.device)
+    if m == 0 or r == 0:
+        return out
+    block_k = 512 if k >= 512 else 256
+    even_k = (k % block_k) == 0
+    _exact_rows_triton_kernel[(r, m)](
+        w,
+        w.stride(0),
+        top,
+        top.stride(0),
+        top.stride(1),
+        x2,
+        x2.stride(0),
+        out,
+        out.stride(0),
+        out.stride(1),
+        k,
+        BLOCK_K=block_k,
+        EVEN_K=even_k,
+        num_warps=4,
+    )
+    return out
 
 
 def backend_env() -> str:
@@ -259,10 +398,31 @@ def exact_rows(w, top, x2, out_dtype=None):
     still points at it. vLLM empties the cache after load, so at TP1 (the
     262144 x 5376 head: its freed segment goes back to the driver) the first
     replay faults with an illegal address (gemma-4-31b, 2026-10-23); where the
-    block is shared with live allocations the stale pointer is silently reused."""
-    acc = (w[top].float() * x2.float().unsqueeze(1)).sum(-1)
+    block is shared with live allocations the stale pointer is silently reused.
+    Chunks over rows in blocks of EXACT_ROWS_CHUNK_M (16) to avoid materializing
+    a 189 MB [M, R, K] FP32 temporary at M=240 while preserving exact FP32
+    accumulation; with SUFFIX_NVFP4_LMHEAD_TRITON_RESCORE=1 on CUDA, launches a
+    single zero-temp fused Triton kernel."""
+    import torch
+
     dst = w.dtype if out_dtype is None else out_dtype
-    return acc if acc.dtype == dst else acc.to(dst)
+    m = top.shape[0]
+    if top.numel() == 0:
+        return torch.empty(top.shape, dtype=dst, device=w.device)
+    if triton_rescore_on() and w.is_cuda and x2.is_cuda and top.is_cuda:
+        if not _HAS_TRITON:
+            raise RuntimeError(f"{MARKER} {TRITON_RESCORE_ENV}=1 requires Triton")
+        if w.stride(-1) == 1 and x2.stride(-1) == 1:
+            return _exact_rows_triton(w, top, x2, dst)
+    if m <= EXACT_ROWS_CHUNK_M:
+        acc = (w[top].float() * x2.float().unsqueeze(1)).sum(-1)
+        return acc if acc.dtype == dst else acc.to(dst)
+    out = torch.empty(top.shape, dtype=dst, device=w.device)
+    for i in range(0, m, EXACT_ROWS_CHUNK_M):
+        j = min(i + EXACT_ROWS_CHUNK_M, m)
+        acc = (w[top[i:j]].float() * x2[i:j].float().unsqueeze(1)).sum(-1)
+        out[i:j] = acc if acc.dtype == dst else acc.to(dst)
+    return out
 
 
 def logits_nvfp4(x2, w, g_w: float, quant, gemm, out_dtype=None, out_f32=None):
@@ -293,10 +453,16 @@ def logits_nvfp4(x2, w, g_w: float, quant, gemm, out_dtype=None, out_f32=None):
 
 
 def replay(st, x2, out_dtype=None):
-    """Graph hot path: x2 [M, K] -> view of the static out rows [M, N]."""
+    """Graph hot path: x2 [M, K] -> view of the static out rows [M, N].
+    When M maps to a larger high-M bucket ``cap_m > M``, zeroes ``gx[M:cap_m]``
+    before replay so dynamic activation ``amax`` is unaffected by stale rows."""
     import torch
     m = x2.shape[0]
+    gm = st.get("graph_m")
+    cap_m = gm[m] if gm is not None else m
     st["gx"][:m].copy_(x2)
+    if cap_m > m:
+        st["gx"][m:cap_m].zero_()
     if out_dtype == torch.float32:
         st["graphs_f32"][m].replay()
         return st["gout_f32"][:m]
@@ -437,17 +603,20 @@ def _device_ops(native):
                             out_dtype=out_dtype, out_f32=out_f32)
 
     def capture(st, out_dtype=None):
-        """One CUDA graph of run() per M = 1..min(max_m, GRAPH_MAX_M) over static
-        gx [graph_max_m, K] / gout [graph_max_m, N] (and gout_f32 for
-        out_dtype=torch.float32; shared pool), then a bit-identity check graph vs
-        eager on ORACLE_MS <= graph_max_m (fatal). M > GRAPH_MAX_M runs eager
-        (or directly inside vLLM's own CUDA graph capture) on FlashInfer without
-        extra static buffers or graph capture cost. Load time only."""
+        """Capture CUDA graphs of run() for M in graph_capture_ms(graph_max_m)
+        (dense 1..min(graph_max_m, 64) plus HIGH_M_GRAPH_BUCKETS up to
+        graph_max_m = min(max_m, graph_max_m_env())) over static gx / gout
+        (and gout_f32 for out_dtype=torch.float32; shared pool), then run a
+        bit-identity check graph vs eager (fatal). M > graph_max_m runs eager
+        (or directly inside vLLM's own CUDA graph capture) on FlashInfer.
+        Load time only."""
         want_f32 = out_dtype == torch.float32
         if out_dtype is not None and out_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"{MARKER} capture: unsupported out_dtype={out_dtype!r}")
         dev = st["w"].device
-        graph_max_m, cur = min(st["max_m"], GRAPH_MAX_M), torch.cuda.current_stream(dev)
+        graph_max_m = min(st["max_m"], graph_max_m_env())
+        cap_ms = graph_capture_ms(graph_max_m)
+        cur = torch.cuda.current_stream(dev)
         gx = st.get("gx")
         if gx is None:
             gx = torch.zeros(graph_max_m, st["k"], dtype=torch.bfloat16, device=dev)
@@ -458,18 +627,18 @@ def _device_ops(native):
         if want_f32 and gout_f32 is None:
             gout_f32 = torch.empty(graph_max_m, st["n"], dtype=torch.float32, device=dev)
         pool = st.get("graph_pool") or torch.cuda.graph_pool_handle()
-        s, graphs = torch.cuda.Stream(dev), [None]
+        s, captured = torch.cuda.Stream(dev), {}
         s.wait_stream(cur)
         # torch.cuda.graph() runs gc.collect() + empty_cache() per capture;
-        # skip them for our <=64 small captures (vLLM's capture does the same)
+        # skip them for our small captures (vLLM's capture does the same)
         with torch.cuda.stream(s), mock.patch("gc.collect", lambda *a: 0), \
                 mock.patch("torch.cuda.empty_cache", lambda: None):
-            for m in range(1, graph_max_m + 1):
+            for m in cap_ms:
                 if want_f32:
                     run(st, gx[:m], gout[:m], out_dtype=torch.float32,
                         out_f32=gout_f32[:m])
                 else:
-                    run(st, gx[:m], gout[:m])  # warm-up (cuBLAS / topk workspaces)
+                    run(st, gx[:m], gout[:m])  # warm-up (topk / Triton workspaces)
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=pool, stream=s):
                     if want_f32:
@@ -477,25 +646,49 @@ def _device_ops(native):
                             out_f32=gout_f32[:m])
                     else:
                         run(st, gx[:m], gout[:m])
-                graphs.append(g)
+                captured[m] = g
         cur.wait_stream(s)
+        graphs = [None]
+        graph_m = [0]
+        for m in range(1, graph_max_m + 1):
+            b = graph_bucket_for_m(m, graph_max_m)
+            graphs.append(captured[b])
+            graph_m.append(b)
         if want_f32:
             st.update(gx=gx, gout=gout, gout_f32=gout_f32, graph_pool=pool,
-                      graphs_f32=graphs)
+                      graph_m=graph_m, graphs_f32=graphs)
         else:
-            st.update(gx=gx, gout=gout, graph_pool=pool, graphs=graphs)
+            st.update(gx=gx, gout=gout, graph_pool=pool,
+                      graph_m=graph_m, graphs=graphs)
         tag = " [fp32]" if want_f32 else ""
+        check_ms = sorted(
+            {m for m in ORACLE_MS if m <= graph_max_m and m in captured}
+            | ({graph_max_m} if graph_max_m > GRAPH_MAX_M else set())
+        )
         gen = torch.Generator(device=dev).manual_seed(1)
-        for m in (m for m in ORACLE_MS if m <= graph_max_m):
+        for m in check_ms:
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
             want = run(st, x, out_dtype=out_dtype)
             if not torch.equal(replay(st, x, out_dtype=out_dtype), want):
                 raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL{tag} N={st['n']} K={st['k']} "
                                    f"M={m}: graph replay != eager (set {GRAPH_ENV}=0)")
+        # Verify bucket padding zero-fill (adversarial stale rows in gx[m:cap_m])
+        pad_m = GRAPH_MAX_M + 1
+        if pad_m < graph_max_m and graph_m[pad_m] > pad_m:
+            cap_m = graph_m[pad_m]
+            x = torch.randn(pad_m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
+            st["gx"][pad_m:cap_m].fill_(1e4)
+            got_pad = replay(st, x, out_dtype=out_dtype).clone()
+            x_pad = torch.zeros(cap_m, st["k"], device=dev, dtype=torch.bfloat16)
+            x_pad[:pad_m].copy_(x)
+            want_pad = run(st, x_pad, out_dtype=out_dtype)[:pad_m]
+            if not torch.equal(got_pad, want_pad):
+                raise RuntimeError(f"{MARKER} GRAPH CHECK FAIL{tag} N={st['n']} K={st['k']} "
+                                   f"M={pad_m} (bucket {cap_m}): padded replay != zero-padded eager")
         # vLLM empties the allocator cache after load: replay again afterwards so a
         # graph that depends on cache-owned memory dies here, not mid-warmup
         torch.cuda.empty_cache()
-        for m in (m for m in ORACLE_MS if m <= graph_max_m):
+        for m in check_ms:
             x = torch.randn(m, st["k"], generator=gen, device=dev, dtype=torch.bfloat16)
             if not torch.equal(replay(st, x, out_dtype=out_dtype),
                                run(st, x, out_dtype=out_dtype)):
@@ -529,7 +722,10 @@ def _device_ops(native):
         xs = {m: torch.randn(m, k, generator=gen, device=dev, dtype=torch.bfloat16)
               for m in autoroute_ms(oxide_max_m)}
         if mode != "ours":
-            fi_extra = flashinfer_tune_ms(max_m)
+            fi_extra = sorted(
+                set(flashinfer_tune_ms(max_m))
+                | set(high_m_graph_buckets(min(max_m, graph_max_m_env())))
+            )
             try:
                 from flashinfer.autotuner import autotune
                 with autotune(True):
@@ -666,13 +862,16 @@ def _make_head_cls(native):
             if graph_on():
                 capture(st)
                 gm = len(st["graphs"]) - 1
+                n_cap = len(graph_capture_ms(gm))
+                buckets_note = (f" ({n_cap} graphs, buckets {','.join(map(str, high_m_graph_buckets(gm)))})"
+                                if gm > GRAPH_MAX_M else "")
                 extra = (f" (M={gm + 1}..{st['max_m']} eager/in-graph flashinfer)"
                          if st["max_m"] > gm else "")
-                _log(f"GRAPHS N={n} K={k}: M=1..{gm} captured, "
+                _log(f"GRAPHS N={n} K={k}: M=1..{gm} captured{buckets_note}, "
                      f"bit-identical to eager{extra}")
                 if _model_head_dtype() == torch.float32:
                     capture(st, out_dtype=torch.float32)
-                    _log(f"GRAPHS [fp32] N={n} K={k}: M=1..{gm} captured, "
+                    _log(f"GRAPHS [fp32] N={n} K={k}: M=1..{gm} captured{buckets_note}, "
                          f"bit-identical to eager{extra}")
             layer._sfx_lmhead = st
             _state["heads"] += 1
@@ -789,6 +988,7 @@ def register():
 
     native = oxide_kernels.native()
     max_m = max_m_env()  # malformed env: fail at startup
+    req_graph_max_m = graph_max_m_env()  # malformed env: fail at startup
     mode = backend_env()
     if mode == "ours":
         raw_max_m = os.environ.get(MAX_M_ENV, "").strip()
@@ -818,9 +1018,17 @@ def register():
     _state["hook"] = torch.nn.modules.module.register_module_forward_pre_hook(
         _first_forward_check)
     _state["armed"] = True
-    graph_max_m = min(max_m, GRAPH_MAX_M)
-    graph_note = (f", graphs M<={graph_max_m}, eager/in-graph flashinfer "
-                  f"M={graph_max_m + 1}..{max_m}" if max_m > graph_max_m else "")
+    graph_max_m = min(max_m, req_graph_max_m)
+    if graph_max_m > GRAPH_MAX_M:
+        b_str = ",".join(map(str, high_m_graph_buckets(graph_max_m)))
+        tail = (f", eager/in-graph flashinfer M={graph_max_m + 1}..{max_m}"
+                if max_m > graph_max_m else "")
+        graph_note = f", graphs M<={graph_max_m} (1..{GRAPH_MAX_M} + buckets {b_str}){tail}"
+    elif max_m > graph_max_m:
+        graph_note = (f", graphs M<={graph_max_m}, eager/in-graph flashinfer "
+                      f"M={graph_max_m + 1}..{max_m}")
+    else:
+        graph_note = ""
     _log(f"armed: ParallelLMHead + LogitsProcessor OOT-registered (M<={max_m} -> "
          f"NVFP4 decode GEMM{graph_note}, bf16/fp32 head_dtype, else stock; {HELION_ENV}={hb})")
     return _state

@@ -77,6 +77,9 @@ except ImportError:
         _HAS_TRITON = False
 
 GATE_ENV = "SUFFIX_ML5_GDP"
+FUSE_NORM_ENV = "SUFFIX_ML5_GDP_FUSE_NORM"
+LORA_PREP_ENV = "SUFFIX_ML5_GDP_LORA_PREP"
+FUSED_NORM_OP_NAME = "suffix_ml5_gdp_attention_fused_norm"
 TAG = "[suffix ml5-gdp]"
 TARGET_MODULE = "nemochonk_vllm.model.gdp"
 
@@ -108,6 +111,14 @@ def _log(msg: str) -> None:
 
 def gate_on() -> bool:
     return os.environ.get(GATE_ENV, "").strip() == "1"
+
+
+def fuse_norm_on() -> bool:
+    return os.environ.get(FUSE_NORM_ENV, "").strip() == "1"
+
+
+def lora_prep_on() -> bool:
+    return os.environ.get(LORA_PREP_ENV, "").strip() == "1"
 
 
 def check_sm120() -> tuple[int, int]:
@@ -149,6 +160,13 @@ def _ml5_gdp_splitv_kernel(
     sb_t,
     sb_h,
     sb_j,
+    decay_delta_ptr,
+    sdd_t,
+    sdd_h,
+    beta_delta_ptr,
+    sbd_t,
+    sbd_h,
+    sbd_j,
     a_log_ptr,
     dt_bias_ptr,
     state_ptr,
@@ -171,6 +189,7 @@ def _ml5_gdp_splitv_kernel(
     NH: tl.constexpr,
     HAS_NUM_ACCEPTED: tl.constexpr,
     HAS_LOWER_BOUND: tl.constexpr,
+    HAS_LORA_DELTA: tl.constexpr,
 ):
     """Split-V (BV=16, 4 CTAs per (b, h)) GDP decode/verify kernel for B*H <= 96.
 
@@ -203,7 +222,12 @@ def _ml5_gdp_splitv_kernel(
             tok = b * W + t
 
             # 1. Single log-decay per token (applied before Householder j=0)
-            x_g = tl.load(decay_ptr + tok * sd_t + h * sd_h).to(tl.float32) + dt_b
+            x_g = tl.load(decay_ptr + tok * sd_t + h * sd_h).to(tl.float32)
+            if HAS_LORA_DELTA:
+                x_g = x_g + tl.load(decay_delta_ptr + tok * sdd_t + h * sdd_h).to(
+                    tl.float32
+                )
+            x_g = x_g + dt_b
             sp = tl.where(x_g <= 20.0, tl.log(1.0 + tl.exp(x_g)), x_g)
             g = neg_exp_a * sp
             if HAS_LOWER_BOUND:
@@ -214,11 +238,15 @@ def _ml5_gdp_splitv_kernel(
             k_base = k_ptr + tok * sk_t + h * sk_h
             v_base = v_ptr + tok * sv_t + h * sv_h
             b_base = beta_ptr + tok * sb_t + h * sb_h
+            bd_base = beta_delta_ptr + tok * sbd_t + h * sbd_h
             for j in tl.static_range(NH):
                 k_j = tl.load(k_base + j * sk_j + k_offs).to(tl.float32)
                 k_j = k_j * tl.rsqrt(tl.sum(k_j * k_j, axis=0) + 1e-6)
                 v_j = tl.load(v_base + j * sv_j + v_offs).to(tl.float32)
-                beta_j = tl.sigmoid(tl.load(b_base + j * sb_j).to(tl.float32))
+                b_val = tl.load(b_base + j * sb_j).to(tl.float32)
+                if HAS_LORA_DELTA:
+                    b_val = b_val + tl.load(bd_base + j * sbd_j).to(tl.float32)
+                beta_j = tl.sigmoid(b_val)
                 s_k = tl.sum(S * k_j[None, :], axis=1)
                 dv = (v_j - s_k) * beta_j
                 S = S + dv[:, None] * k_j[None, :]
@@ -264,6 +292,13 @@ def _ml5_gdp_fused_norm_kernel(
     sb_t,
     sb_h,
     sb_j,
+    decay_delta_ptr,
+    sdd_t,
+    sdd_h,
+    beta_delta_ptr,
+    sbd_t,
+    sbd_h,
+    sbd_j,
     a_log_ptr,
     dt_bias_ptr,
     state_ptr,
@@ -293,6 +328,7 @@ def _ml5_gdp_fused_norm_kernel(
     HAS_NUM_ACCEPTED: tl.constexpr,
     HAS_LOWER_BOUND: tl.constexpr,
     FUSE_NORM: tl.constexpr,
+    HAS_LORA_DELTA: tl.constexpr,
 ):
     """Full-head (BV=64, grid=(B, H)) GDP decode/verify kernel for B*H > 96.
 
@@ -327,7 +363,12 @@ def _ml5_gdp_fused_norm_kernel(
             tok = b * W + t
 
             # 1. Single log-decay per token
-            x_g = tl.load(decay_ptr + tok * sd_t + h * sd_h).to(tl.float32) + dt_b
+            x_g = tl.load(decay_ptr + tok * sd_t + h * sd_h).to(tl.float32)
+            if HAS_LORA_DELTA:
+                x_g = x_g + tl.load(decay_delta_ptr + tok * sdd_t + h * sdd_h).to(
+                    tl.float32
+                )
+            x_g = x_g + dt_b
             sp = tl.where(x_g <= 20.0, tl.log(1.0 + tl.exp(x_g)), x_g)
             g = neg_exp_a * sp
             if HAS_LOWER_BOUND:
@@ -338,11 +379,15 @@ def _ml5_gdp_fused_norm_kernel(
             k_base = k_ptr + tok * sk_t + h * sk_h
             v_base = v_ptr + tok * sv_t + h * sv_h
             b_base = beta_ptr + tok * sb_t + h * sb_h
+            bd_base = beta_delta_ptr + tok * sbd_t + h * sbd_h
             for j in tl.static_range(NH):
                 k_j = tl.load(k_base + j * sk_j + k_offs).to(tl.float32)
                 k_j = k_j * tl.rsqrt(tl.sum(k_j * k_j, axis=0) + 1e-6)
                 v_j = tl.load(v_base + j * sv_j + v_offs).to(tl.float32)
-                beta_j = tl.sigmoid(tl.load(b_base + j * sb_j).to(tl.float32))
+                b_val = tl.load(b_base + j * sb_j).to(tl.float32)
+                if HAS_LORA_DELTA:
+                    b_val = b_val + tl.load(bd_base + j * sbd_j).to(tl.float32)
+                beta_j = tl.sigmoid(b_val)
                 s_k = tl.sum(S * k_j[None, :], axis=1)
                 dv = (v_j - s_k) * beta_j
                 S = S + dv[:, None] * k_j[None, :]
@@ -397,6 +442,8 @@ def ml5_gdp_reference(
     gate: torch.Tensor | None = None,
     norm_w: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
+    decay_delta: torch.Tensor | None = None,
+    beta_delta: torch.Tensor | None = None,
     null_block_id: int = NULL_BLOCK_ID,
     inplace_state: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -431,6 +478,16 @@ def ml5_gdp_reference(
         )
     if (gate is None) != (norm_w is None):
         raise ValueError(f"{TAG} gate and norm_w must both be set or both be None")
+    if (decay_delta is None) != (beta_delta is None):
+        raise ValueError(
+            f"{TAG} decay_delta and beta_delta must both be set or both be None"
+        )
+    if decay_delta is not None and beta_delta is not None:
+        if decay_delta.shape != (T, H) or beta_delta.shape != (T, H, nh):
+            raise ValueError(
+                f"{TAG} mismatched decay_delta/beta_delta shapes: "
+                f"{tuple(decay_delta.shape)}, {tuple(beta_delta.shape)}"
+            )
 
     state = ssm_state if inplace_state else ssm_state.clone()
     out = torch.zeros((T, H, V), dtype=q.dtype, device=q.device)
@@ -443,6 +500,9 @@ def ml5_gdp_reference(
     vf = v.float()
     df = decay.float()
     bf = beta_logits.float()
+    if decay_delta is not None and beta_delta is not None:
+        df = df + decay_delta.float()
+        bf = bf + beta_delta.float()
     neg_exp_a = -torch.exp(a_log.float())  # [H]
     dt_b = dt_bias.float()  # [H]
 
@@ -611,6 +671,8 @@ def ml5_gdp_decode(
     gate: torch.Tensor | None = None,
     norm_w: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
+    decay_delta: torch.Tensor | None = None,
+    beta_delta: torch.Tensor | None = None,
     null_block_id: int = NULL_BLOCK_ID,
     force_kernel: str | None = None,
 ) -> None:
@@ -631,6 +693,22 @@ def ml5_gdp_decode(
     )
     if (gate is None) != (norm_w is None):
         raise ValueError(f"{TAG} gate and norm_w must both be set or both be None")
+    if (decay_delta is None) != (beta_delta is None):
+        raise ValueError(
+            f"{TAG} decay_delta and beta_delta must both be set or both be None"
+        )
+    has_lora_delta = decay_delta is not None and beta_delta is not None
+    if has_lora_delta:
+        assert decay_delta is not None and beta_delta is not None
+        if decay_delta.shape != (B * W, H) or beta_delta.shape != (
+            B * W,
+            H,
+            EXPECTED_NH,
+        ):
+            raise ValueError(
+                f"{TAG} unexpected decay_delta/beta_delta shapes: "
+                f"{tuple(decay_delta.shape)}, {tuple(beta_delta.shape)}"
+            )
     if num_accepted_tokens is not None:
         if num_accepted_tokens.shape != (B,) or num_accepted_tokens.stride(0) != 1:
             raise ValueError(
@@ -646,6 +724,19 @@ def ml5_gdp_decode(
     lb_val = float(decay_lower_bound) if has_lower_bound else 0.0
     scale = 1.0 / math.sqrt(EXPECTED_K)
     acc_ptr = num_accepted_tokens if has_num_accepted else state_indices
+
+    if has_lora_delta:
+        assert decay_delta is not None and beta_delta is not None
+        dd_ptr, sdd_t, sdd_h = decay_delta, decay_delta.stride(0), decay_delta.stride(1)
+        bd_ptr, sbd_t, sbd_h, sbd_j = (
+            beta_delta,
+            beta_delta.stride(0),
+            beta_delta.stride(1),
+            beta_delta.stride(2),
+        )
+    else:
+        dd_ptr, sdd_t, sdd_h = decay, 0, 0
+        bd_ptr, sbd_t, sbd_h, sbd_j = beta_logits, 0, 0, 0
 
     use_splitv = (
         (B * H <= SPLITV_MAX_BH and not fuse_norm)
@@ -677,6 +768,13 @@ def ml5_gdp_decode(
             beta_logits.stride(0),
             beta_logits.stride(1),
             beta_logits.stride(2),
+            dd_ptr,
+            sdd_t,
+            sdd_h,
+            bd_ptr,
+            sbd_t,
+            sbd_h,
+            sbd_j,
             a_log,
             dt_bias,
             ssm_state,
@@ -699,13 +797,19 @@ def ml5_gdp_decode(
             NH=EXPECTED_NH,
             HAS_NUM_ACCEPTED=has_num_accepted,
             HAS_LOWER_BOUND=has_lower_bound,
+            HAS_LORA_DELTA=has_lora_delta,
             num_warps=4,
         )
     else:
         if fuse_norm:
             assert gate is not None and norm_w is not None
-            g3 = gate.view(B * W, H, EXPECTED_V) if gate.ndim == 2 else gate
+            g3 = gate.unflatten(-1, (H, EXPECTED_V)) if gate.ndim == 2 else gate
             nw2 = norm_w.view(H, EXPECTED_V) if norm_w.ndim == 1 else norm_w
+            if g3.shape != (B * W, H, EXPECTED_V) or nw2.shape != (H, EXPECTED_V):
+                raise ValueError(
+                    f"{TAG} unexpected gate/norm_w shapes: gate={tuple(g3.shape)}, "
+                    f"norm_w={tuple(nw2.shape)} (expected {(B * W, H, EXPECTED_V)} / {(H, EXPECTED_V)})"
+                )
             if g3.stride(-1) != 1 or nw2.stride(-1) != 1:
                 raise ValueError(f"{TAG} gate and norm_w innermost dim must be contiguous")
             g_ptr, sg_t, sg_h = g3, g3.stride(0), g3.stride(1)
@@ -733,6 +837,13 @@ def ml5_gdp_decode(
             beta_logits.stride(0),
             beta_logits.stride(1),
             beta_logits.stride(2),
+            dd_ptr,
+            sdd_t,
+            sdd_h,
+            bd_ptr,
+            sbd_t,
+            sbd_h,
+            sbd_j,
             a_log,
             dt_bias,
             ssm_state,
@@ -762,6 +873,7 @@ def ml5_gdp_decode(
             HAS_NUM_ACCEPTED=has_num_accepted,
             HAS_LOWER_BOUND=has_lower_bound,
             FUSE_NORM=fuse_norm,
+            HAS_LORA_DELTA=has_lora_delta,
             num_warps=8,
         )
 
@@ -833,6 +945,153 @@ def _layer_contract_errors(layer) -> list[str]:
     return errs
 
 
+def _extract_o_norm_params(layer) -> tuple[torch.Tensor, float]:
+    """Validate ``layer.o_norm`` matches fused ``RMSNormGated(group_size=64,
+    norm_before_gate=False, activation='silu', bias=None)`` and return
+    ``(weight, eps)``. Fails closed loudly on any contract mismatch."""
+    o_norm = getattr(layer, "o_norm", None)
+    if o_norm is None:
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: layer {getattr(layer, 'prefix', '?')} has no o_norm"
+        )
+    if getattr(o_norm, "norm_before_gate", True) is not False:
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: o_norm.norm_before_gate="
+            f"{getattr(o_norm, 'norm_before_gate', None)!r} != False"
+        )
+    if getattr(o_norm, "group_size", None) != EXPECTED_V:
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: o_norm.group_size="
+            f"{getattr(o_norm, 'group_size', None)!r} != {EXPECTED_V}"
+        )
+    act = getattr(o_norm, "activation", None)
+    if act not in ("silu", "swish"):
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: o_norm.activation={act!r} not in ('silu', 'swish')"
+        )
+    if getattr(o_norm, "bias", None) is not None:
+        raise RuntimeError(f"{TAG} {FUSE_NORM_ENV}=1: o_norm.bias must be None")
+    weight = getattr(o_norm, "weight", None)
+    expected_w = (layer.local_v_heads * EXPECTED_V,)
+    if not isinstance(weight, torch.Tensor) or tuple(weight.shape) != expected_w:
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: o_norm.weight shape "
+            f"{None if weight is None else tuple(weight.shape)} != {expected_w}"
+        )
+    eps = getattr(o_norm, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(o_norm, "eps", None)
+    if eps is None:
+        raise RuntimeError(
+            f"{TAG} {FUSE_NORM_ENV}=1: o_norm missing variance_epsilon/eps"
+        )
+    return weight, float(eps)
+
+
+def _lora_decay_beta_eligible(layer, module) -> bool:
+    """True when ``layer.w_decay_beta`` is a standard unquantized BF16
+    ``BaseLayerWithLoRA`` wrapper (e.g. ``MergedColumnParallelLinearWithLoRA``)
+    whose base projection can run inside ``gdn_decode_prep`` while its LoRA
+    delta is computed via ``punica_wrapper.add_lora_linear`` and fused into
+    ``ml5_gdp_decode`` in registers."""
+    wb = getattr(layer, "w_decay_beta", None)
+    if wb is None or not isinstance(wb, module.BaseLayerWithLoRA):
+        return False
+    base = getattr(wb, "base_layer", None)
+    if base is None:
+        return False
+    weight = getattr(base, "weight", None)
+    num_rows = layer.local_v_heads * (1 + layer.num_householder)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+        or weight.shape[0] != num_rows
+        or weight.dtype != torch.bfloat16
+        or weight.stride(1) != 1
+    ):
+        return False
+    if getattr(base, "bias", None) is not None:
+        return False
+    if getattr(base, "gather_output", False):
+        return False
+    if getattr(wb, "punica_wrapper", None) is None:
+        return False
+    lora_a = getattr(wb, "lora_a_stacked", None)
+    lora_b = getattr(wb, "lora_b_stacked", None)
+    slices = getattr(wb, "output_slices", None)
+    if not lora_a or not lora_b or not slices:
+        return False
+    if not (len(lora_a) == len(lora_b) == len(slices)):
+        return False
+    if not (
+        all(isinstance(t, torch.Tensor) for t in lora_a)
+        and all(isinstance(t, torch.Tensor) for t in lora_b)
+    ):
+        return False
+    if sum(int(s) for s in slices) != num_rows:
+        return False
+    lora_bias = getattr(wb, "lora_bias_stacked", None)
+    if lora_bias is not None and any(b is not None for b in lora_bias):
+        return False
+    return True
+
+
+def _ensure_fused_norm_custom_op(module):
+    """Register the Dynamo-opaque custom op ``suffix_ml5_gdp_attention_fused_norm``
+    (idempotent per ``torch.ops.vllm`` namespace)."""
+    vllm_ops = getattr(torch.ops, "vllm", None)
+    existing = (
+        getattr(vllm_ops, FUSED_NORM_OP_NAME, None) if vllm_ops is not None else None
+    )
+    if existing is not None:
+        return existing
+
+    direct_reg = getattr(module, "direct_register_custom_op", None)
+    eager_break = getattr(module, "eager_break_during_capture", None)
+    if direct_reg is None or eager_break is None:
+        raise RuntimeError(
+            f"{TAG} anchor drift: {module.__name__} missing "
+            "direct_register_custom_op or eager_break_during_capture"
+        )
+    layer_name_type = getattr(module, "LayerNameType", str)
+
+    def _op_impl(
+        mixed_qkv,
+        decay,
+        beta,
+        hidden_states,
+        gate,
+        output,
+        layer_name,
+    ):
+        layer = module.get_forward_context().no_compile_layers[
+            module._resolve_layer_name(layer_name)
+        ]
+        layer._suffix_forward_core_fused_norm(
+            mixed_qkv, decay, beta, hidden_states, gate, output
+        )
+
+    _op_impl.__annotations__ = {
+        "mixed_qkv": torch.Tensor,
+        "decay": torch.Tensor,
+        "beta": torch.Tensor,
+        "hidden_states": torch.Tensor,
+        "gate": torch.Tensor,
+        "output": torch.Tensor,
+        "layer_name": layer_name_type,
+        "return": None,
+    }
+    wrapped = eager_break(_op_impl)
+    if not getattr(wrapped, "__annotations__", None):
+        wrapped.__annotations__ = dict(_op_impl.__annotations__)
+    direct_reg(
+        op_name=FUSED_NORM_OP_NAME,
+        op_func=wrapped,
+        mutates_args=["output"],
+    )
+    return getattr(torch.ops.vllm, FUSED_NORM_OP_NAME)
+
+
 def apply_to_module(module) -> None:
     """Patch ``nemochonk_vllm.model.gdp.MistralGDPAttention`` in place.
 
@@ -870,6 +1129,58 @@ def apply_to_module(module) -> None:
         raise RuntimeError(
             f"{TAG} anchor drift: _decode signature {decode_params} != {expected_decode}"
         )
+
+    want_fuse_norm = fuse_norm_on()
+    want_lora_prep = lora_prep_on()
+
+    orig_forward_fused_decodes = None
+    if want_lora_prep:
+        orig_forward_fused_decodes = getattr(cls, "_forward_fused_decodes", None)
+        if orig_forward_fused_decodes is None:
+            raise RuntimeError(
+                f"{TAG} anchor drift: MistralGDPAttention missing _forward_fused_decodes"
+            )
+        ffd_params = list(inspect.signature(orig_forward_fused_decodes).parameters)
+        expected_ffd = ["self", "metadata", "mixed_qkv", "hidden_states", "output"]
+        if ffd_params != expected_ffd:
+            raise RuntimeError(
+                f"{TAG} anchor drift: _forward_fused_decodes signature "
+                f"{ffd_params} != {expected_ffd}"
+            )
+        if not hasattr(module, "gdn_decode_prep"):
+            raise RuntimeError(
+                f"{TAG} anchor drift: {module.__name__} missing gdn_decode_prep"
+            )
+
+    orig_forward = None
+    orig_forward_core = None
+    fused_norm_op = None
+    if want_fuse_norm:
+        orig_forward = getattr(cls, "forward", None)
+        orig_forward_core = getattr(cls, "_forward_core", None)
+        if orig_forward is None or orig_forward_core is None:
+            raise RuntimeError(
+                f"{TAG} anchor drift: MistralGDPAttention missing forward or _forward_core"
+            )
+        fwd_params = list(inspect.signature(orig_forward).parameters)
+        if fwd_params != ["self", "positions", "hidden_states", "qkv_gate_input"]:
+            raise RuntimeError(
+                f"{TAG} anchor drift: forward signature {fwd_params} != "
+                "['self', 'positions', 'hidden_states', 'qkv_gate_input']"
+            )
+        fc_params = list(inspect.signature(orig_forward_core).parameters)
+        expected_fc = ["self", "mixed_qkv", "decay", "beta", "hidden_states", "output"]
+        if fc_params != expected_fc:
+            raise RuntimeError(
+                f"{TAG} anchor drift: _forward_core signature {fc_params} != {expected_fc}"
+            )
+        for helper_name in ("_encode_layer_name", "_resolve_layer_name", "call_row_parallel"):
+            if not hasattr(module, helper_name):
+                raise RuntimeError(
+                    f"{TAG} anchor drift: {module.__name__} missing {helper_name}"
+                )
+        fused_norm_op = _ensure_fused_norm_custom_op(module)
+
     if getattr(cls, "_suffix_ml5_gdp_patched", False):
         return
 
@@ -893,10 +1204,14 @@ def apply_to_module(module) -> None:
                 f"{TAG} layer {getattr(self, 'prefix', '?')} violates SM120 GDP contract: "
                 f"{'; '.join(errs)}"
             )
+        wb_ok = (
+            not isinstance(self.w_decay_beta, module.BaseLayerWithLoRA)
+            or (want_lora_prep and _lora_decay_beta_eligible(self, module))
+        )
         return (
             self.conv_kernel_size == 4
             and self.local_v_heads * (1 + self.num_householder) <= module.MAX_NUM_LOGITS
-            and not isinstance(self.w_decay_beta, module.BaseLayerWithLoRA)
+            and wb_ok
             and not module.envs.VLLM_BATCH_INVARIANT
         )
 
@@ -918,9 +1233,16 @@ def apply_to_module(module) -> None:
                 f"{TAG} layer {getattr(self, 'prefix', '?')} violates SM120 GDP contract: "
                 f"{'; '.join(errs)}"
             )
+        lora_ctx = getattr(self, "_suffix_lora_delta_ctx", None)
+        decay_delta = lora_ctx[0] if lora_ctx is not None else None
+        beta_delta = lora_ctx[1] if lora_ctx is not None else None
+
         # Ragged speculative windows (fewer drafted tokens than B * W) route by
         # batch shape to stock FLA, matching gdp.py's own contract.
         if mixed_qkv.shape[0] != state_indices.numel():
+            if decay_delta is not None and beta_delta is not None:
+                decay = decay + decay_delta
+                beta_logits = beta_logits + beta_delta
             orig_decode(
                 self,
                 mixed_qkv,
@@ -935,6 +1257,22 @@ def apply_to_module(module) -> None:
 
         q, k, v = self._split_qkv(mixed_qkv)
         ssm_state = self.kv_cache[1]
+        B, W = state_indices.shape
+        H = self.local_v_heads
+
+        norm_ctx = getattr(self, "_suffix_fused_norm_ctx", None)
+        fuse_gate = None
+        norm_w = None
+        norm_eps = 1e-6
+        if (
+            want_fuse_norm
+            and norm_ctx is not None
+            and B * H > SPLITV_MAX_BH
+            and norm_ctx["gate"].shape[0] == mixed_qkv.shape[0]
+        ):
+            norm_w, norm_eps = _extract_o_norm_params(self)
+            fuse_gate = norm_ctx["gate"]
+
         ml5_gdp_decode(
             q,
             k,
@@ -948,21 +1286,229 @@ def apply_to_module(module) -> None:
             state_indices,
             num_accepted_tokens,
             output,
+            gate=fuse_gate,
+            norm_w=norm_w,
+            norm_eps=norm_eps,
+            decay_delta=decay_delta,
+            beta_delta=beta_delta,
             null_block_id=getattr(module, "NULL_BLOCK_ID", NULL_BLOCK_ID),
         )
+        if fuse_gate is not None:
+            norm_ctx["applied"] = True
         if not _STATE["launch_logged"]:
             _STATE["launch_logged"] = True
-            B, W = state_indices.shape
-            H = self.local_v_heads
-            kern = "splitv" if B * H <= SPLITV_MAX_BH else "fused_norm"
+            kern = "splitv" if (B * H <= SPLITV_MAX_BH and fuse_gate is None) else "fused_norm"
             _log(
                 f"ACTIVE first decode launch ({getattr(self, 'prefix', '?')}): "
                 f"B={B} W={W} H={H} K={EXPECTED_K} V={EXPECTED_V} nh={EXPECTED_NH} "
-                f"kernel={kern}"
+                f"kernel={kern} fuse_norm={fuse_gate is not None} "
+                f"lora_delta={decay_delta is not None}"
             )
 
     cls._use_fused_decode_prep = _ml5_use_fused_decode_prep
     cls._decode = _ml5_decode
+
+    if want_lora_prep:
+        assert orig_forward_fused_decodes is not None
+
+        def _ml5_forward_fused_decodes(
+            self,
+            metadata,
+            mixed_qkv: torch.Tensor,
+            hidden_states: torch.Tensor,
+            output: torch.Tensor,
+        ) -> None:
+            if not isinstance(self.w_decay_beta, module.BaseLayerWithLoRA):
+                orig_forward_fused_decodes(
+                    self, metadata, mixed_qkv, hidden_states, output
+                )
+                return
+            if metadata.num_spec_decodes:
+                num_seqs = metadata.num_spec_decodes
+                num_tokens = metadata.num_spec_decode_tokens
+                state_indices = metadata.spec_state_indices_tensor
+                query_start_loc = metadata.spec_query_start_loc
+                num_accepted = metadata.num_accepted_tokens
+                assert (
+                    state_indices is not None
+                    and query_start_loc is not None
+                    and num_accepted is not None
+                ), "Speculative windows need their slots, offsets and accepted counts"
+                state_indices = state_indices[:num_seqs]
+                conv_slots = state_indices[:, 0]
+                query_start_loc = query_start_loc[: num_seqs + 1]
+                num_accepted = num_accepted[:num_seqs]
+                conv_qsl = query_start_loc
+            else:
+                num_seqs = num_tokens = metadata.num_decodes
+                slots = metadata.non_spec_state_indices_tensor
+                query_start_loc = metadata.non_spec_query_start_loc
+                assert slots is not None and query_start_loc is not None, (
+                    "Decodes need their slots and offsets"
+                )
+                conv_slots = slots[:num_seqs]
+                state_indices = conv_slots[:, None]
+                query_start_loc = query_start_loc[: num_seqs + 1]
+                num_accepted = conv_qsl = None
+
+            wb = self.w_decay_beta
+            mixed_qkv = mixed_qkv[:num_tokens]
+            conv_state, conv_weight = self._conv_state_and_weight()
+            weight = wb.base_layer.weight
+            if not isinstance(weight, torch.Tensor):
+                raise RuntimeError(
+                    f"{TAG} {LORA_PREP_ENV}=1: expected unquantized base_layer.weight Tensor, "
+                    f"got {type(weight)}"
+                )
+            decay, beta_logits = module.gdn_decode_prep(
+                mixed_qkv,
+                conv_state,
+                conv_weight,
+                conv_slots,
+                hidden_states,
+                weight,
+                self.local_v_heads,
+                self.num_householder,
+                getattr(module, "NULL_BLOCK_ID", NULL_BLOCK_ID),
+                query_start_loc=conv_qsl,
+                num_accepted_tokens=num_accepted,
+            )
+            num_rows = self.local_v_heads * (1 + self.num_householder)
+            lora_delta = torch.zeros(
+                (num_tokens, num_rows),
+                dtype=decay.dtype,
+                device=decay.device,
+            )
+            if num_tokens > 0:
+                wb.punica_wrapper.add_lora_linear(
+                    lora_delta,
+                    hidden_states[:num_tokens],
+                    wb.lora_a_stacked,
+                    wb.lora_b_stacked,
+                    1.0,
+                    wb.output_slices,
+                )
+            decay_delta = lora_delta[:, : self.local_v_heads]
+            beta_delta = lora_delta[:, self.local_v_heads :].unflatten(
+                -1, (self.local_v_heads, self.num_householder)
+            )
+            prev_lora_ctx = getattr(self, "_suffix_lora_delta_ctx", None)
+            self._suffix_lora_delta_ctx = (decay_delta, beta_delta)
+            try:
+                self._decode(
+                    mixed_qkv,
+                    decay,
+                    beta_logits,
+                    state_indices,
+                    query_start_loc,
+                    num_accepted,
+                    output[:num_tokens],
+                )
+            finally:
+                self._suffix_lora_delta_ctx = prev_lora_ctx
+
+        cls._forward_fused_decodes = _ml5_forward_fused_decodes
+
+    if want_fuse_norm:
+        assert orig_forward_core is not None and fused_norm_op is not None
+
+        def _suffix_forward_core_fused_norm(
+            self,
+            mixed_qkv: torch.Tensor,
+            decay: torch.Tensor,
+            beta: torch.Tensor,
+            hidden_states: torch.Tensor,
+            gate: torch.Tensor,
+            output: torch.Tensor,
+        ) -> None:
+            if module.get_forward_context().attn_metadata is None:
+                orig_forward_core(self, mixed_qkv, decay, beta, hidden_states, output)
+                normed = self.o_norm(output, gate)
+                if normed.data_ptr() != output.data_ptr():
+                    output.copy_(normed)
+                return
+
+            metadata = self._metadata()
+            if metadata is None:
+                output.zero_()
+                return
+
+            num_written = (
+                metadata.num_prefill_tokens
+                + metadata.num_decode_tokens
+                + metadata.num_spec_decode_tokens
+            )
+            pure_single_decode = (
+                metadata.num_prefills == 0
+                and num_written > 0
+                and bool(metadata.num_spec_decodes) != bool(metadata.num_decodes)
+            )
+            ctx = (
+                {"gate": gate[:num_written], "applied": False}
+                if pure_single_decode
+                else None
+            )
+            prev_ctx = getattr(self, "_suffix_fused_norm_ctx", None)
+            self._suffix_fused_norm_ctx = ctx
+            try:
+                orig_forward_core(self, mixed_qkv, decay, beta, hidden_states, output)
+            finally:
+                self._suffix_fused_norm_ctx = prev_ctx
+
+            if ctx is not None and ctx["applied"]:
+                return
+            if num_written > 0:
+                out_slice = output[:num_written]
+                normed = self.o_norm(out_slice, gate[:num_written])
+                if normed.data_ptr() != out_slice.data_ptr():
+                    out_slice.copy_(normed)
+
+        def _ml5_forward_fused_norm(
+            self,
+            positions: torch.Tensor,
+            hidden_states: torch.Tensor,
+            qkv_gate_input,
+        ) -> torch.Tensor:
+            del positions
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+            mixed_qkv, gate = qkv_gate.split(
+                [
+                    (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
+                    self.output_dim // self.tp_size,
+                ],
+                dim=-1,
+            )
+            layer_name = module._encode_layer_name(self.prefix)
+            decay_beta = (
+                torch.ops.vllm.mistral_large5_gdp_decay_beta(
+                    hidden_states,
+                    layer_name=layer_name,
+                    num_outputs=self.local_v_heads * (1 + self.num_householder),
+                )
+                if torch.compiler.is_compiling()
+                else self._decay_beta(hidden_states)
+            )
+            decay, beta = decay_beta.split(
+                [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
+            )
+            output = hidden_states.new_empty(
+                hidden_states.shape[0], self.output_dim // self.tp_size
+            )
+            fused_norm_op(
+                mixed_qkv,
+                decay,
+                beta,
+                hidden_states,
+                gate,
+                output,
+                layer_name=layer_name,
+            )
+            output, _ = module.call_row_parallel(self.o_proj, output)
+            return output
+
+        cls._suffix_forward_core_fused_norm = _suffix_forward_core_fused_norm
+        cls.forward = _ml5_forward_fused_norm
+
     cls._suffix_ml5_gdp_patched = True
     _STATE["patched"] = True
 
@@ -973,6 +1519,10 @@ def install() -> bool:
     Returns ``True`` if armed/applied, ``False`` if gate is off.
     """
     if not gate_on():
+        if fuse_norm_on() or lora_prep_on():
+            raise RuntimeError(
+                f"{TAG} {FUSE_NORM_ENV}=1 / {LORA_PREP_ENV}=1 requires {GATE_ENV}=1"
+            )
         return False
     if TARGET_MODULE in sys.modules:
         apply_to_module(sys.modules[TARGET_MODULE])
@@ -985,7 +1535,13 @@ def install() -> bool:
             sys.meta_path.insert(0, _PostImportFinder(TARGET_MODULE, apply_to_module))
     if not _STATE["installed"]:
         _STATE["installed"] = True
-        _log("installed")
+        extras = []
+        if fuse_norm_on():
+            extras.append("fuse_norm=1")
+        if lora_prep_on():
+            extras.append("lora_prep=1")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        _log(f"installed{suffix}")
     return True
 
 
