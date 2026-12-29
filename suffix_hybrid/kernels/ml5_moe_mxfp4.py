@@ -68,7 +68,13 @@ E2M1_VALUES = (
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
 
-_INSTALLED: dict[str, Any] = {"done": False, "orig_apply": None}
+_INSTALLED: dict[str, Any] = {
+    "done": False,
+    "orig_apply": None,
+    "orig_process_weights_after_loading": None,
+    "native_backend": None,
+    "native_logged": False,
+}
 
 
 def _jit(fn=None, **kwargs):
@@ -1156,6 +1162,49 @@ def _check_checkpoint_weight_layout(layer: Any, backend: Any = None) -> None:
         )
 
 
+def _resolve_native_backend(mxfp4_mod: Any) -> Any:
+    """Resolve the EMULATION backend enum (or string sentinel) for the hook."""
+    enum_cls = getattr(mxfp4_mod, "Mxfp4MoeBackend", None)
+    if enum_cls is not None:
+        emu = getattr(enum_cls, "EMULATION", None)
+        if emu is not None:
+            return emu
+    try:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            Mxfp4MoeBackend,
+        )
+
+        return Mxfp4MoeBackend.EMULATION
+    except Exception:
+        return "EMULATION"
+
+
+def _is_qualifying_layer(method: Any, layer: Any) -> bool:
+    """True only for the ML5 single-layout non-gated MXFP4 MoE contract."""
+    activation = getattr(
+        layer, "activation", getattr(getattr(method, "moe", None), "activation", None)
+    )
+    if not _is_clamped_relu2_no_mul(activation):
+        return False
+    moe = getattr(method, "moe", None)
+    if getattr(moe, "w13_num_shards", 1) != 1:
+        return False
+    if getattr(layer, "shared_experts", None) is not None:
+        return False
+    if getattr(moe, "shared_expert_prefix", None) is not None:
+        return False
+    if getattr(moe, "is_fused_shared_expert_requested", False):
+        return False
+    if getattr(moe, "has_bias", False):
+        return False
+    if (
+        getattr(layer, "w13_bias", None) is not None
+        or getattr(layer, "w2_bias", None) is not None
+    ):
+        return False
+    return True
+
+
 def install(mxfp4_mod=None, *, capability_fn=None) -> bool:
     """Install the single-layout SM120 MXFP4 MoE hook when ``SUFFIX_ML5_MOE_MXFP4=1``.
 
@@ -1194,10 +1243,36 @@ def install(mxfp4_mod=None, *, capability_fn=None) -> bool:
             f"{MARKER} anchor drift in {getattr(mxfp4_mod, '__name__', mxfp4_mod)}: "
             "missing Mxfp4MoEMethod.apply"
         )
+    if not hasattr(cls, "process_weights_after_loading"):
+        raise RuntimeError(
+            f"{MARKER} anchor drift in {getattr(mxfp4_mod, '__name__', mxfp4_mod)}: "
+            "missing Mxfp4MoEMethod.process_weights_after_loading"
+        )
     if getattr(cls, "__suffix_ml5_moe_mxfp4_installed__", False):
         return True
 
     orig_apply = cls.apply
+    orig_process_weights_after_loading = cls.process_weights_after_loading
+    native_backend = _resolve_native_backend(mxfp4_mod)
+
+    def _ml5_mxfp4_process_weights_after_loading(self, layer):
+        if _is_qualifying_layer(self, layer):
+            # Validate the resident checkpoint layout before accepting it.
+            # The custom kernel reads these tensors directly; never let
+            # Marlin repack them.
+            _check_checkpoint_weight_layout(layer, None)
+            self.mxfp4_backend = native_backend
+            self.moe_kernel = None
+            self.moe_quant_config = None
+            self._suffix_ml5_native_checkpoint = True
+            if not _INSTALLED["native_logged"]:
+                _INSTALLED["native_logged"] = True
+                _log(
+                    "retaining checkpoint MXFP4 layout (no Marlin repack; "
+                    f"mxfp4_backend -> {_backend_name(native_backend)})"
+                )
+            return
+        return orig_process_weights_after_loading(self, layer)
 
     def _ml5_mxfp4_apply(
         self,
@@ -1254,11 +1329,17 @@ def install(mxfp4_mod=None, *, capability_fn=None) -> bool:
         )
 
     cls.apply = _ml5_mxfp4_apply
+    cls.process_weights_after_loading = _ml5_mxfp4_process_weights_after_loading
     cls.__suffix_ml5_moe_mxfp4_installed__ = True
-    _INSTALLED.update(done=True, orig_apply=orig_apply)
+    _INSTALLED.update(
+        done=True,
+        orig_apply=orig_apply,
+        orig_process_weights_after_loading=orig_process_weights_after_loading,
+        native_backend=native_backend,
+    )
     _log(
         f"ACTIVE: single-layout SM120 MXFP4 MoE armed on Mxfp4MoEMethod "
         f"(W4A16 GEMV M<{min_m}, tl.dot_scaled {mode}xFP4 M>={min_m}, "
-        f"clamped_relu2_no_mul)."
+        f"clamped_relu2_no_mul; native checkpoint layout retained, no Marlin repack)."
     )
     return True
