@@ -911,6 +911,75 @@ def test_relu2_hook_install_dispatch_and_fail_closed(clean_relu2_state, capsys):
         mxfp8_ffn.forward(torch.randn(4, 30, dtype=torch.bfloat16))
 
 
+def test_relu2_hook_hoists_helpers_and_batch_invariant(clean_relu2_state):
+    """Helpers and VLLM_BATCH_INVARIANT are resolved once at install time,
+    never per forward call (Dynamo / CUDA-graph capture safety)."""
+    mod = _make_fake_mlp_module()
+    clean_relu2_state.setitem(sys.modules, relu2_mod.TARGET_MODULE, mod)
+    clean_relu2_state.setenv(relu2_mod.GATE_ENV, "1")
+
+    calls = {"helpers": 0, "batch_invariant": 0}
+    orig_resolve = relu2_mod._resolve_quant_helpers
+    orig_batch = relu2_mod._is_batch_invariant
+
+    def _resolve(m):
+        calls["helpers"] += 1
+        return orig_resolve(m)
+
+    def _batch():
+        calls["batch_invariant"] += 1
+        return orig_batch()
+
+    clean_relu2_state.setattr(relu2_mod, "_resolve_quant_helpers", _resolve)
+    clean_relu2_state.setattr(relu2_mod, "_is_batch_invariant", _batch)
+
+    assert relu2_mod.install() is True
+    assert calls == {"helpers": 1, "batch_invariant": 1}
+
+    clean_relu2_state.setattr(torch.cuda, "is_available", lambda: True)
+    clean_relu2_state.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    clean_relu2_state.setattr(
+        relu2_mod, "clamped_relu2_mxfp8", relu2_mod.clamped_relu2_mxfp8_reference
+    )
+    ffn = mod.ClampedReLU2FeedForward(quant_key=mod.kMxfp8Dynamic)
+    x = torch.randn(4, 2048, dtype=torch.bfloat16)
+    out1 = ffn.forward(x)
+    out2 = ffn.forward(x)
+    assert out1.shape == out2.shape == (4, 2048)
+    # No per-call helper resolution or env lookup happened during forward.
+    assert calls == {"helpers": 1, "batch_invariant": 1}
+
+    # Full K3 bit-parity of the QuantizedActivation produced by the hook.
+    q_ref, s_ref = relu2_mod.clamped_relu2_mxfp8_reference(x, ffn.clamp_scale)
+    qa = mod.row_parallel_inputs[-1]
+    assert isinstance(qa, mod.QuantizedActivation)
+    assert torch.equal(qa.data.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(qa.scale, s_ref)
+
+
+def test_relu2_hook_batch_invariant_bypass_is_cached(clean_relu2_state):
+    mod = _make_fake_mlp_module()
+    clean_relu2_state.setitem(sys.modules, relu2_mod.TARGET_MODULE, mod)
+    clean_relu2_state.setenv(relu2_mod.GATE_ENV, "1")
+
+    calls = {"batch_invariant": 0}
+
+    def _batch():
+        calls["batch_invariant"] += 1
+        return True
+
+    clean_relu2_state.setattr(relu2_mod, "_is_batch_invariant", _batch)
+    assert relu2_mod.install() is True
+    assert calls["batch_invariant"] == 1
+
+    ffn = mod.ClampedReLU2FeedForward(quant_key=mod.kMxfp8Dynamic)
+    x = torch.randn(4, 2048, dtype=torch.bfloat16)
+    ffn.forward(x)
+    assert mod.stock_calls == [(4, 2048)]
+    assert not isinstance(mod.row_parallel_inputs[-1], mod.QuantizedActivation)
+    assert calls["batch_invariant"] == 1
+
+
 def test_gdp_launcher_grid_selection_and_contract_validation(clean_gdp_state):
     """Verify B*H <= 96 routes to _ml5_gdp_splitv_kernel with grid=(B,H,4),
     and B*H > 96 routes to _ml5_gdp_fused_norm_kernel with grid=(B,H)."""

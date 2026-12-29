@@ -719,6 +719,9 @@ def test_ml5_moe_mxfp4_install_hook_fail_closed_and_dispatch(monkeypatch):
             def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
                 return "stock"
 
+            def process_weights_after_loading(self, layer):
+                return None
+
         mod.Mxfp4MoEMethod = Mxfp4MoEMethod
         return mod
 
@@ -774,6 +777,324 @@ def test_ml5_moe_mxfp4_install_hook_fail_closed_and_dispatch(monkeypatch):
     assert seen["kw"]["clamp_limit"] == 16.0
     assert seen["kw"]["act_mode"] == "fp8"
     assert seen["kw"]["min_m"] == 256
+
+
+def test_ml5_moe_mxfp4_rejects_marlin_repacked_weights(monkeypatch):
+    """Fail closed loud on Marlin-repacked weights / non-checkpoint layouts."""
+    def _make_fake_mxfp4_mod():
+        mod = types.ModuleType("vllm.model_executor.layers.quantization.mxfp4")
+
+        class Mxfp4MoEMethod:
+            def __init__(self, activation="clamped_relu2_no_mul", w13_num_shards=1,
+                         mxfp4_backend=None):
+                self.moe = types.SimpleNamespace(
+                    activation=activation,
+                    w13_num_shards=w13_num_shards,
+                    activation_clamped_relu2_limit=16.0,
+                )
+                self.mxfp4_backend = mxfp4_backend
+
+            def apply(self, layer, x, topk_weights, topk_ids,
+                      shared_experts=None, shared_experts_input=None):
+                return "stock"
+
+            def process_weights_after_loading(self, layer):
+                return None
+
+        mod.Mxfp4MoEMethod = Mxfp4MoEMethod
+        return mod
+
+    monkeypatch.setenv(MOE.GATE, "1")
+    mod = _make_fake_mxfp4_mod()
+    assert MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0)) is True
+
+    w1, w1s, w2, w2s = _make_mxfp4_moe_weights(4, 64, 64, seed=2)
+    x = torch.randn(4, 64).bfloat16()
+    tw = torch.full((4, 2), 0.5)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+
+    def _layer(**overrides):
+        base = dict(
+            activation="clamped_relu2_no_mul",
+            w13_weight=w1,
+            w13_weight_scale=w1s,
+            w2_weight=w2,
+            w2_weight_scale=w2s,
+            expert_map=None,
+            activation_clamped_relu2_limit=16.0,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    # 1. Marlin backend name is refused even when shapes happen to look valid.
+    marlin_backend = types.SimpleNamespace(name="MARLIN", value="MARLIN")
+    with pytest.raises(RuntimeError, match="refusing backend MARLIN.*Marlin weight repacking"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, marlin_backend).apply(
+            _layer(), x, tw, ids
+        )
+
+    # 2. Repacked shape under an otherwise-allowed backend fails loud.
+    repacked_w1 = torch.zeros(4, 64, 16, dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="Marlin weight repacking mismatch.*w13_weight"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight=repacked_w1), x, tw, ids
+        )
+
+    # 3. Missing scale tensor (e.g. TRITON backend frees it) fails loud.
+    with pytest.raises(RuntimeError, match="missing checkpoint MXFP4 tensor.*w13_weight_scale"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight_scale=None), x, tw, ids
+        )
+
+    # 4. Wrong dtype fails loud.
+    with pytest.raises(RuntimeError, match="Marlin weight repacking mismatch.*w13_weight"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight=w1.float()), x, tw, ids
+        )
+
+    # 5. Valid checkpoint layout under EMULATION still dispatches.
+    seen = {}
+
+    def _fake_forward(x_in, w1_in, w1s_in, w2_in, w2s_in, tw_in, ids_in, **kw):
+        seen["same_weights"] = (
+            w1_in is w1 and w1s_in is w1s and w2_in is w2 and w2s_in is w2s
+        )
+        return torch.zeros_like(x_in)
+
+    monkeypatch.setattr(MOE, "ml5_moe_mxfp4_forward", _fake_forward)
+    out = mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+        _layer(), x, tw, ids
+    )
+    assert out.shape == x.shape
+    assert seen["same_weights"] is True
+
+
+def _make_fake_mxfp4_mod_with_process_weights():
+    mod = types.ModuleType("vllm.model_executor.layers.quantization.mxfp4")
+
+    class Mxfp4MoeBackend:
+        EMULATION = "EMULATION"
+        MARLIN = "MARLIN"
+
+    mod.Mxfp4MoeBackend = Mxfp4MoeBackend
+
+    class Mxfp4MoEMethod:
+        def __init__(
+            self,
+            activation="clamped_relu2_no_mul",
+            w13_num_shards=1,
+            mxfp4_backend="MARLIN",
+            shared_expert_prefix=None,
+            is_fused_shared_expert_requested=False,
+            has_bias=False,
+        ):
+            self.moe = types.SimpleNamespace(
+                activation=activation,
+                w13_num_shards=w13_num_shards,
+                activation_clamped_relu2_limit=16.0,
+                shared_expert_prefix=shared_expert_prefix,
+                is_fused_shared_expert_requested=is_fused_shared_expert_requested,
+                has_bias=has_bias,
+            )
+            self.mxfp4_backend = mxfp4_backend
+            self.experts_cls = types.SimpleNamespace(is_monolithic=lambda: False)
+            self.moe_kernel = None
+            self.moe_quant_config = None
+            self.pwal_calls = []
+
+        def process_weights_after_loading(self, layer):
+            self.pwal_calls.append(layer)
+            # Simulate Marlin repacking: replace the checkpoint tensors with a
+            # repacked layout (wrong shape/dtype for the custom kernel).
+            layer.w13_weight = torch.zeros(1, 1, 1, dtype=torch.int32)
+            layer.w2_weight = torch.zeros(1, 1, 1, dtype=torch.int32)
+
+        def apply(
+            self,
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        ):
+            return "stock"
+
+    mod.Mxfp4MoEMethod = Mxfp4MoEMethod
+    return mod
+
+
+def _reset_moe_installed(monkeypatch):
+    monkeypatch.setattr(
+        MOE,
+        "_INSTALLED",
+        {
+            "done": False,
+            "orig_apply": None,
+            "orig_process_weights_after_loading": None,
+            "native_backend": None,
+            "native_logged": False,
+        },
+    )
+
+
+def test_ml5_moe_mxfp4_process_weights_retains_checkpoint_layout(monkeypatch):
+    """Qualifying ML5 layer skips Marlin repack, keeps the single resident
+    checkpoint tensors untouched, and apply() dispatches cleanly."""
+    monkeypatch.setenv(MOE.GATE, "1")
+    _reset_moe_installed(monkeypatch)
+    mod = _make_fake_mxfp4_mod_with_process_weights()
+    assert MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0)) is True
+
+    w1, w1s, w2, w2s = _make_mxfp4_moe_weights(4, 64, 64, seed=3)
+    layer = types.SimpleNamespace(
+        activation="clamped_relu2_no_mul",
+        w13_weight=w1,
+        w13_weight_scale=w1s,
+        w2_weight=w2,
+        w2_weight_scale=w2s,
+        expert_map=None,
+        activation_clamped_relu2_limit=16.0,
+    )
+    method = mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "MARLIN")
+    method.process_weights_after_loading(layer)
+
+    # Original Marlin repack was skipped; single resident tensors untouched.
+    assert method.pwal_calls == []
+    assert layer.w13_weight is w1
+    assert layer.w13_weight_scale is w1s
+    assert layer.w2_weight is w2
+    assert layer.w2_weight_scale is w2s
+    assert MOE._backend_name(method.mxfp4_backend) == "EMULATION"
+    assert method.moe_kernel is None
+    assert method.moe_quant_config is None
+    assert method._suffix_ml5_native_checkpoint is True
+    # apply() passes the layout guard and dispatches with the same tensors.
+    MOE._check_checkpoint_weight_layout(layer, method.mxfp4_backend)
+
+    seen = {}
+
+    def _fake_forward(x_in, w1_in, w1s_in, w2_in, w2s_in, tw_in, ids_in, **kw):
+        seen["same_weights"] = (
+            w1_in is w1 and w1s_in is w1s and w2_in is w2 and w2s_in is w2s
+        )
+        return torch.zeros_like(x_in)
+
+    monkeypatch.setattr(MOE, "ml5_moe_mxfp4_forward", _fake_forward)
+    x = torch.randn(4, 64).bfloat16()
+    tw = torch.full((4, 2), 0.5)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    out = method.apply(layer, x, tw, ids)
+    assert out.shape == x.shape
+    assert seen["same_weights"] is True
+
+
+def test_ml5_moe_mxfp4_process_weights_non_qualifying_falls_through(monkeypatch):
+    """Non-qualifying layers fall through cleanly to the original Marlin path."""
+    monkeypatch.setenv(MOE.GATE, "1")
+    _reset_moe_installed(monkeypatch)
+    mod = _make_fake_mxfp4_mod_with_process_weights()
+    assert MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0)) is True
+
+    w1, w1s, w2, w2s = _make_mxfp4_moe_weights(4, 64, 64, seed=4)
+
+    def _layer(**overrides):
+        base = dict(
+            activation="clamped_relu2_no_mul",
+            w13_weight=w1,
+            w13_weight_scale=w1s,
+            w2_weight=w2,
+            w2_weight_scale=w2s,
+            expert_map=None,
+            activation_clamped_relu2_limit=16.0,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    cases = [
+        ("silu", dict(activation="silu"), {}),
+        ("gated", {}, dict(w13_num_shards=2)),
+        ("shared_experts_attr", dict(shared_experts=object()), {}),
+        (
+            "shared_expert_prefix",
+            {},
+            dict(shared_expert_prefix="model.layers.0.mlp.shared_experts"),
+        ),
+        ("fused_shared_requested", {}, dict(is_fused_shared_expert_requested=True)),
+        ("has_bias", {}, dict(has_bias=True)),
+        ("layer_bias", dict(w13_bias=torch.zeros(4, 64)), {}),
+    ]
+    for name, layer_over, method_kw in cases:
+        layer = _layer(**layer_over)
+        method = mod.Mxfp4MoEMethod(
+            method_kw.get("activation", "clamped_relu2_no_mul"),
+            method_kw.get("w13_num_shards", 1),
+            "MARLIN",
+            shared_expert_prefix=method_kw.get("shared_expert_prefix"),
+            is_fused_shared_expert_requested=method_kw.get(
+                "is_fused_shared_expert_requested", False
+            ),
+            has_bias=method_kw.get("has_bias", False),
+        )
+        method.process_weights_after_loading(layer)
+        assert method.pwal_calls == [layer], name
+        assert method.mxfp4_backend == "MARLIN", name
+        assert not getattr(method, "_suffix_ml5_native_checkpoint", False), name
+        # Original simulated Marlin repack ran.
+        assert layer.w13_weight.dtype == torch.int32, name
+
+
+def test_ml5_moe_mxfp4_gate_off_process_weights_untouched(monkeypatch):
+    """SUFFIX_ML5_MOE_MXFP4=0 leaves process_weights_after_loading and apply
+    completely untouched."""
+    monkeypatch.delenv(MOE.GATE, raising=False)
+    mod = _make_fake_mxfp4_mod_with_process_weights()
+    assert MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0)) is False
+
+    w1, w1s, w2, w2s = _make_mxfp4_moe_weights(4, 64, 64, seed=5)
+    layer = types.SimpleNamespace(
+        activation="clamped_relu2_no_mul",
+        w13_weight=w1,
+        w13_weight_scale=w1s,
+        w2_weight=w2,
+        w2_weight_scale=w2s,
+        expert_map=None,
+        activation_clamped_relu2_limit=16.0,
+    )
+    method = mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "MARLIN")
+    method.process_weights_after_loading(layer)
+    assert method.pwal_calls == [layer]
+    assert method.mxfp4_backend == "MARLIN"
+    assert layer.w13_weight.dtype == torch.int32  # original repack ran
+    assert not hasattr(method, "_suffix_ml5_native_checkpoint")
+
+    x = torch.randn(4, 64).bfloat16()
+    tw = torch.full((4, 2), 0.5)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    assert method.apply(layer, x, tw, ids) == "stock"
+
+
+def test_ml5_moe_mxfp4_install_requires_process_weights_anchor(monkeypatch):
+    monkeypatch.setenv(MOE.GATE, "1")
+    mod = types.ModuleType("vllm.model_executor.layers.quantization.mxfp4")
+
+    class Mxfp4MoEMethod:
+        def apply(
+            self,
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        ):
+            return "stock"
+
+    mod.Mxfp4MoEMethod = Mxfp4MoEMethod
+    with pytest.raises(
+        RuntimeError, match="missing Mxfp4MoEMethod.process_weights_after_loading"
+    ):
+        MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0))
 
 
 def test_ml5_moe_mxfp4_triton_ast_and_single_layout():
