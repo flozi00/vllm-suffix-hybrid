@@ -417,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             rec = next((j for j in job_list if j.get("name") == job_name), None)
             if rec:
-                st = str(rec.get("status") or rec.get("phase") or "").lower()
+                st = str(rec.get("state") or rec.get("status") or rec.get("phase") or rec.get("pod_phase") or "").lower()
                 succeeded = int(rec.get("succeeded") or 0)
                 failed = int(rec.get("failed") or 0)
                 if succeeded >= 1 or st in ("succeeded", "complete", "completed"):
