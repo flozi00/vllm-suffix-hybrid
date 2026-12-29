@@ -1066,6 +1066,96 @@ def _is_clamped_relu2_no_mul(activation: Any) -> bool:
     return val == "clamped_relu2_no_mul" or name == "CLAMPED_RELU2_NO_MUL"
 
 
+def _backend_name(backend: Any) -> str:
+    """Normalize a vLLM Mxfp4MoeBackend (or test stand-in) to an upper-case name."""
+    if backend is None:
+        return ""
+    for attr in ("name", "value"):
+        val = getattr(backend, attr, None)
+        if isinstance(val, str) and val:
+            return val.upper()
+    return str(backend).upper()
+
+
+def _check_checkpoint_weight_layout(layer: Any, backend: Any = None) -> None:
+    """Fail closed unless the layer holds the single checkpoint MXFP4 layout.
+
+    The custom kernel reads the checkpoint layout directly:
+      w13_weight       uint8 [E_local, I, H_lat // 2]
+      w13_weight_scale uint8 [E_local, I, H_lat // 32]
+      w2_weight        uint8 [E_local, H_lat, I // 2]
+      w2_weight_scale  uint8 [E_local, H_lat, I // 32]
+
+    vLLM's Marlin (and other repacking) backends replace these tensors with
+    repacked/swizzled layouts during process_weights_after_loading. Refuse
+    loudly instead of computing on the wrong layout.
+    """
+    name = _backend_name(backend)
+    if name and name not in ("EMULATION", "NONE"):
+        raise RuntimeError(
+            f"{MARKER} refusing backend {name}: weights are repacked/swizzled "
+            "away from the checkpoint MXFP4 layout (e.g. Marlin weight "
+            "repacking); the single-layout kernel requires checkpoint "
+            "[E, I, H//2] uint8 + UE8M0 scales. Fail closed."
+        )
+
+    w1 = getattr(layer, "w13_weight", None)
+    w1s = getattr(layer, "w13_weight_scale", None)
+    w2 = getattr(layer, "w2_weight", None)
+    w2s = getattr(layer, "w2_weight_scale", None)
+    missing = [
+        n
+        for n, t in (
+            ("w13_weight", w1),
+            ("w13_weight_scale", w1s),
+            ("w2_weight", w2),
+            ("w2_weight_scale", w2s),
+        )
+        if not isinstance(t, torch.Tensor)
+    ]
+    if missing:
+        raise RuntimeError(
+            f"{MARKER} Marlin weight repacking mismatch: missing checkpoint "
+            f"MXFP4 tensor(s) {missing}; the single-layout kernel requires "
+            "w13_weight/w13_weight_scale/w2_weight/w2_weight_scale in the "
+            "checkpoint layout. Fail closed."
+        )
+    if w1.dim() != 3 or w2.dim() != 3:
+        raise RuntimeError(
+            f"{MARKER} Marlin weight repacking mismatch: expected 3D checkpoint "
+            f"weights, got w13_weight={tuple(w1.shape)} "
+            f"w2_weight={tuple(w2.shape)}. Fail closed."
+        )
+    e_local, inter, h_half = (int(v) for v in w1.shape)
+    h = h_half * 2
+    expected = {
+        "w13_weight": ((e_local, inter, h // 2), torch.uint8),
+        "w13_weight_scale": ((e_local, inter, h // MXFP_BLOCK), torch.uint8),
+        "w2_weight": ((e_local, h, inter // 2), torch.uint8),
+        "w2_weight_scale": ((e_local, h, inter // MXFP_BLOCK), torch.uint8),
+    }
+    actual = {
+        "w13_weight": (tuple(w1.shape), w1.dtype),
+        "w13_weight_scale": (tuple(w1s.shape), w1s.dtype),
+        "w2_weight": (tuple(w2.shape), w2.dtype),
+        "w2_weight_scale": (tuple(w2s.shape), w2s.dtype),
+    }
+    for key, (shape, dtype) in expected.items():
+        got_shape, got_dtype = actual[key]
+        if got_shape != shape or got_dtype != dtype:
+            raise RuntimeError(
+                f"{MARKER} Marlin weight repacking mismatch: {key} is "
+                f"{got_shape}:{got_dtype}, expected checkpoint layout "
+                f"{shape}:{dtype}. The single-layout kernel cannot read "
+                "repacked/swizzled weights. Fail closed."
+            )
+    if h % 64 != 0 or inter % 64 != 0:
+        raise RuntimeError(
+            f"{MARKER} Marlin weight repacking mismatch: H={h} and I={inter} "
+            "must be multiples of 64 (two 32-element MXFP blocks). Fail closed."
+        )
+
+
 def install(mxfp4_mod=None, *, capability_fn=None) -> bool:
     """Install the single-layout SM120 MXFP4 MoE hook when ``SUFFIX_ML5_MOE_MXFP4=1``.
 
@@ -1136,6 +1226,7 @@ def install(mxfp4_mod=None, *, capability_fn=None) -> bool:
                 f"{MARKER} fused shared_experts inside routed apply is not supported "
                 "(MistralLarge5 executes shared_experts separately)"
             )
+        _check_checkpoint_weight_layout(layer, getattr(self, "mxfp4_backend", None))
         limit = getattr(
             layer,
             "activation_clamped_relu2_limit",

@@ -492,17 +492,15 @@ def apply_to_module(module) -> None:
         return
 
     custom_op = _ensure_custom_op()
-    cached_helpers: list[tuple[Any, Any, Any]] = []
-
-    def _get_helpers():
-        if not cached_helpers:
-            cached_helpers.append(_resolve_quant_helpers(module))
-        return cached_helpers[0]
+    # Resolve the vLLM helpers and the batch-invariant env flag once at
+    # install time so the per-call forward has no lazy imports or env lookups
+    # (Dynamo / CUDA-graph capture must not graph-break on them).
+    qa_cls, get_key, mxfp8_key = _resolve_quant_helpers(module)
+    batch_invariant = _is_batch_invariant()
 
     def _fused_forward(self, hidden_states):
-        qa_cls, get_key, mxfp8_key = _get_helpers()
         if (
-            _is_batch_invariant()
+            batch_invariant
             or get_key(self.w2) != mxfp8_key
             or hasattr(getattr(self.w2, "quant_method", None), "_lora")
             or hasattr(self.w2, "punica_wrapper")

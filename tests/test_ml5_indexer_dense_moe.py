@@ -776,6 +776,93 @@ def test_ml5_moe_mxfp4_install_hook_fail_closed_and_dispatch(monkeypatch):
     assert seen["kw"]["min_m"] == 256
 
 
+def test_ml5_moe_mxfp4_rejects_marlin_repacked_weights(monkeypatch):
+    """Fail closed loud on Marlin-repacked weights / non-checkpoint layouts."""
+    def _make_fake_mxfp4_mod():
+        mod = types.ModuleType("vllm.model_executor.layers.quantization.mxfp4")
+
+        class Mxfp4MoEMethod:
+            def __init__(self, activation="clamped_relu2_no_mul", w13_num_shards=1,
+                         mxfp4_backend=None):
+                self.moe = types.SimpleNamespace(
+                    activation=activation,
+                    w13_num_shards=w13_num_shards,
+                    activation_clamped_relu2_limit=16.0,
+                )
+                self.mxfp4_backend = mxfp4_backend
+
+            def apply(self, layer, x, topk_weights, topk_ids,
+                      shared_experts=None, shared_experts_input=None):
+                return "stock"
+
+        mod.Mxfp4MoEMethod = Mxfp4MoEMethod
+        return mod
+
+    monkeypatch.setenv(MOE.GATE, "1")
+    mod = _make_fake_mxfp4_mod()
+    assert MOE.install(mxfp4_mod=mod, capability_fn=lambda dev: (12, 0)) is True
+
+    w1, w1s, w2, w2s = _make_mxfp4_moe_weights(4, 64, 64, seed=2)
+    x = torch.randn(4, 64).bfloat16()
+    tw = torch.full((4, 2), 0.5)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+
+    def _layer(**overrides):
+        base = dict(
+            activation="clamped_relu2_no_mul",
+            w13_weight=w1,
+            w13_weight_scale=w1s,
+            w2_weight=w2,
+            w2_weight_scale=w2s,
+            expert_map=None,
+            activation_clamped_relu2_limit=16.0,
+        )
+        base.update(overrides)
+        return types.SimpleNamespace(**base)
+
+    # 1. Marlin backend name is refused even when shapes happen to look valid.
+    marlin_backend = types.SimpleNamespace(name="MARLIN", value="MARLIN")
+    with pytest.raises(RuntimeError, match="refusing backend MARLIN.*Marlin weight repacking"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, marlin_backend).apply(
+            _layer(), x, tw, ids
+        )
+
+    # 2. Repacked shape under an otherwise-allowed backend fails loud.
+    repacked_w1 = torch.zeros(4, 64, 16, dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="Marlin weight repacking mismatch.*w13_weight"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight=repacked_w1), x, tw, ids
+        )
+
+    # 3. Missing scale tensor (e.g. TRITON backend frees it) fails loud.
+    with pytest.raises(RuntimeError, match="missing checkpoint MXFP4 tensor.*w13_weight_scale"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight_scale=None), x, tw, ids
+        )
+
+    # 4. Wrong dtype fails loud.
+    with pytest.raises(RuntimeError, match="Marlin weight repacking mismatch.*w13_weight"):
+        mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+            _layer(w13_weight=w1.float()), x, tw, ids
+        )
+
+    # 5. Valid checkpoint layout under EMULATION still dispatches.
+    seen = {}
+
+    def _fake_forward(x_in, w1_in, w1s_in, w2_in, w2s_in, tw_in, ids_in, **kw):
+        seen["same_weights"] = (
+            w1_in is w1 and w1s_in is w1s and w2_in is w2 and w2s_in is w2s
+        )
+        return torch.zeros_like(x_in)
+
+    monkeypatch.setattr(MOE, "ml5_moe_mxfp4_forward", _fake_forward)
+    out = mod.Mxfp4MoEMethod("clamped_relu2_no_mul", 1, "EMULATION").apply(
+        _layer(), x, tw, ids
+    )
+    assert out.shape == x.shape
+    assert seen["same_weights"] is True
+
+
 def test_ml5_moe_mxfp4_triton_ast_and_single_layout():
     src = (REPO / "suffix_hybrid/kernels/ml5_moe_mxfp4.py").read_text()
     tree = ast.parse(src)

@@ -503,6 +503,7 @@ def _clean_env_and_state(monkeypatch):
         non_sm120_logged=False,
         launch_logged=False,
         fallback_logged=False,
+        fully_sharded_logged=False,
         max_m=LF.DEFAULT_MAX_M,
         max_r=LF.DEFAULT_MAX_R,
         orig_add_lora_linear=None,
@@ -1435,6 +1436,58 @@ def test_wrapped_punica_dispatch_and_fallbacks(monkeypatch, capsys, meta_layout)
         y_init.clone(), x, a_ok, b_ok, 1.0, slices, future_vllm_kwarg=True
     )
     assert len(orig_calls) == 7
+
+
+def test_wrapped_punica_fully_sharded_is_inert_and_logs_once(monkeypatch, capsys):
+    """lora_fully_sharded=true bypasses add_lora_linear in vLLM; the wrapper
+    must delegate to the original and log INERT exactly once."""
+    torch.manual_seed(7)
+    monkeypatch.setenv(LF.GATE_ENV, "1")
+    monkeypatch.setattr(LF, "_device_capability", lambda: (12, 0))
+
+    orig_calls: list[dict[str, Any]] = []
+    mod = _make_mock_punica_module(record_orig_calls=orig_calls)
+    assert LF.apply(mod) is True
+
+    dtype = torch.bfloat16
+    slices = (20, 40)
+    total_n = sum(slices)
+    a_ok, b_ok = _make_lora_weights(3, 16, 64, slices, dtype)
+    tok_lids = [0, -1, 2, 1, 0, -1, 2, 0]
+    punica = mod.PunicaWrapperGPU(_make_token_lora_tensor(tok_lids))
+    punica.lora_config = types.SimpleNamespace(fully_sharded_loras=True)
+
+    x = torch.randn(len(tok_lids), 64, dtype=dtype)
+    y_init = torch.randn(len(tok_lids), total_n, dtype=dtype)
+    y1 = y_init.clone()
+    punica.add_lora_linear(y1, x, a_ok, b_ok, 1.5, slices)
+    assert len(orig_calls) == 1
+    err1 = capsys.readouterr().err
+    assert "INERT under lora_fully_sharded=true" in err1
+    torch.testing.assert_close(
+        y1,
+        _naive_per_token_oracle(y_init, x, a_ok, b_ok, 1.5, slices, tok_lids),
+        rtol=2e-3,
+        atol=2e-3,
+    )
+
+    # Second call still delegates but does not re-log.
+    y2 = y_init.clone()
+    punica.add_lora_linear(y2, x, a_ok, b_ok, 1.5, slices)
+    assert len(orig_calls) == 2
+    assert "INERT under lora_fully_sharded=true" not in capsys.readouterr().err
+
+    # fully_sharded_loras=False still takes the fused path (no orig call).
+    punica.lora_config = types.SimpleNamespace(fully_sharded_loras=False)
+    y3 = y_init.clone()
+    punica.add_lora_linear(y3, x, a_ok, b_ok, 1.5, slices)
+    assert len(orig_calls) == 2
+    torch.testing.assert_close(
+        y3,
+        _naive_per_token_oracle(y_init, x, a_ok, b_ok, 1.5, slices, tok_lids),
+        rtol=2e-3,
+        atol=2e-3,
+    )
 
 
 # ===========================================================================

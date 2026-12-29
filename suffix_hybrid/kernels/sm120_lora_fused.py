@@ -126,6 +126,7 @@ _STATE: dict[str, Any] = {
     "non_sm120_logged": False,
     "launch_logged": False,
     "fallback_logged": False,
+    "fully_sharded_logged": False,
     "max_m": DEFAULT_MAX_M,
     "max_r": DEFAULT_MAX_R,
     "orig_add_lora_linear": None,
@@ -1629,6 +1630,28 @@ def apply(punica_gpu_module: Any = None) -> bool:
                     output_slices,
                     buffer=buffer,
                     **kwargs,
+                )
+            return orig_add_lora_linear(
+                self,
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                scale,
+                output_slices,
+                **kwargs,
+            )
+
+        lora_config = getattr(self, "lora_config", None)
+        if getattr(lora_config, "fully_sharded_loras", False):
+            if not _STATE["fully_sharded_logged"]:
+                _STATE["fully_sharded_logged"] = True
+                _log(
+                    "WARNING: sm120_lora_fused: INERT under "
+                    "lora_fully_sharded=true because vLLM bypasses "
+                    "add_lora_linear (sharded LoRA layers call "
+                    "add_shrink/add_expand directly); delegating to original "
+                    "add_lora_linear"
                 )
             return orig_add_lora_linear(
                 self,
