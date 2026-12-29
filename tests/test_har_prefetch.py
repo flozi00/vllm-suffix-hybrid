@@ -446,3 +446,72 @@ def test_gate_off_is_inert_and_boot_gate_is_allowlisted(tmp_path):
     on = subprocess.run([sys.executable, "-c", probe], env={**env, hp.GATE_ENV: "1"},
                         capture_output=True, text=True, cwd=tmp_path)
     assert off.stdout.strip() == "0" and on.stdout.strip() == "1", (off.stderr, on.stderr)
+
+
+def test_lora_wrapped_linears_are_watched_and_base_weights_prefetched(monkeypatch):
+    """vLLM's BaseLayerWithLoRA wrappers call base_layer.quant_method.apply directly
+    (never base_layer.__call__); har_prefetch must hook the wrapper, collect base_layer
+    weights, avoid double-hooking base_layer, and skip inactive LoRA adapter tensors."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(hp, "MIN_BYTES", 16)
+    r = hp.Recorder(budget=1 << 30)
+    r.device = torch.device("cpu")
+    got = []
+
+    class FakeLoRALinear(nn.Module):
+        def __init__(self, k, n):
+            super().__init__()
+            self.base_layer = nn.Linear(k, n, bias=False)
+            self.lora_a_stacked = nn.Parameter(torch.randn(10, 1, 32, k), requires_grad=False)
+            self.lora_b_stacked = nn.Parameter(torch.randn(10, 1, n, 32), requires_grad=False)
+
+        def forward(self, x):
+            # Exact vLLM LoRA wrapper behavior: never invokes self.base_layer.__call__!
+            return F.linear(x, self.base_layer.weight)
+
+    class LoRARoot(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = FakeLoRALinear(64, 64)
+            self.w2 = FakeLoRALinear(64, 64)
+
+        def forward(self, input_ids, positions):
+            x = torch.zeros(positions.shape[-1], 64, dtype=torch.float32)
+            x = self.w1(x)
+            got.append(r.on_ar())
+            x = self.w2(x)
+            got.append(r.on_ar())
+            return x
+
+    root = LoRARoot()
+    # Hooks only the 2 LoRA wrappers (base_layers marked seen, not double-hooked).
+    assert r.attach_root("target", root) == 2
+    ids, pos = torch.zeros(6, dtype=torch.int64), torch.arange(6)
+    root(ids, pos)
+    got.clear()
+    root(ids, pos)
+    # After the first AR, w2.base_layer.weight is prefetched (and NOT lora_a/b_stacked).
+    assert got[0] is not None and got[1] is None
+    assert _starts(got[0]) == _aligned([root.w2.base_layer.weight])
+
+
+def test_runner_patch_is_inert_on_tp1_but_fails_closed_on_tp_gt_1(monkeypatch, capsys):
+    """Heterogeneous pools (nemochonk-v8: TP=1 m0/m1 + TP=2 main/m2) share env vars:
+    SUFFIX_HAR_L2_PREFETCH=1 must be cleanly inert on TP=1 and fail closed on TP>=2."""
+    class GPUModelRunner:
+        def __init__(self, tp):
+            self.parallel_config = types.SimpleNamespace(tensor_parallel_size=tp)
+            self.model = nn.Linear(8, 8)
+
+        def load_model(self):
+            return "loaded"
+
+    mod = types.SimpleNamespace(GPUModelRunner=GPUModelRunner)
+    hp._patch_runner(mod)
+    monkeypatch.setattr(hp, "RECORDER", None)
+
+    assert GPUModelRunner(tp=1).load_model() == "loaded"
+    assert "INERT: SUFFIX_HAR_L2_PREFETCH=1 on tp_size=1" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit, match="no host all-reduce"):
+        GPUModelRunner(tp=2).load_model()

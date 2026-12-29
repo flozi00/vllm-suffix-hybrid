@@ -864,11 +864,18 @@ def _require_sm120(dev: torch.device, where: str, capability_fn=None) -> tuple[i
 def _build_expert_route(
     local_ids: torch.Tensor, e_local: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build deterministic ``(pair_sorted, counts, starts)`` for active local pairs."""
+    """Build deterministic ``(pair_sorted, counts, starts)`` for active local pairs.
+
+    Uses fixed-size ``scatter_add_`` instead of ``torch.bincount`` (which performs
+    a D2H ``.max().item()`` sync on CUDA and fails CUDA-graph capture).
+    """
     flat = local_ids.reshape(-1).to(torch.int64)
     keys = torch.where(flat >= 0, flat, torch.full_like(flat, e_local))
     order = torch.argsort(keys, stable=True).to(torch.int32)
-    counts = torch.bincount(keys, minlength=e_local + 1)[:e_local].to(torch.int32)
+    counts_full = torch.zeros((e_local + 1,), dtype=torch.int32, device=keys.device)
+    if keys.numel() > 0:
+        counts_full.scatter_add_(0, keys, torch.ones_like(keys, dtype=torch.int32))
+    counts = counts_full[:e_local]
     starts = torch.cumsum(counts, dim=0, dtype=torch.int32) - counts
     return order.contiguous(), counts.contiguous(), starts.contiguous()
 

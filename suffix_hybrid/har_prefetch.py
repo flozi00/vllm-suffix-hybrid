@@ -123,7 +123,7 @@ def make_table(rows, device):
     return torch.tensor(flat, dtype=torch.int64, device=device).view(cap, 2), cap
 
 
-def watched(m) -> bool:
+def _is_base_linear(m) -> bool:
     import torch
 
     if isinstance(m, torch.nn.Linear):
@@ -135,10 +135,38 @@ def watched(m) -> bool:
     return isinstance(m, LinearBase)
 
 
+def _lora_base_linear(m):
+    """If ``m`` is a vLLM LoRA wrapper around a Linear-like ``base_layer``
+    (e.g. ColumnParallelLinearWithLoRA / RowParallelLinearWithLoRA), return
+    ``m.base_layer``; otherwise ``None``.
+
+    vLLM's LoRA wrappers call ``self.base_layer.quant_method.apply(...)``
+    directly without invoking ``self.base_layer.__call__``, so hooking
+    ``base_layer`` alone never fires under ``lora_enabled=true``.
+    """
+    if _is_base_linear(m):
+        return None
+    base = getattr(m, "base_layer", None)
+    if base is None or base is m:
+        return None
+    return base if _is_base_linear(base) else None
+
+
+def watched(m) -> bool:
+    return _is_base_linear(m) or _lora_base_linear(m) is not None
+
+
 def own_tensors(m, device) -> list:
-    """The module's own (non-recursive) parameters and buffers on device, in order."""
+    """The module's own (non-recursive) parameters and buffers on device, in order.
+
+    For LoRA linear wrappers, collects the underlying ``base_layer``'s tensors
+    (the dense weights & scales read on every step) rather than wasting the L2
+    prefetch budget on inactive adapter slots.
+    """
+    base = _lora_base_linear(m)
+    target = base if base is not None else m
     out = []
-    for name, t in list(m._parameters.items()) + list(m._buffers.items()):
+    for name, t in list(target._parameters.items()) + list(target._buffers.items()):
         if name in SKIP_PARAMS:
             continue
         if t is not None and t.device == device and t.numel() * t.element_size() >= MIN_BYTES:
@@ -187,6 +215,9 @@ class Recorder:
             if watched(m) or "_suffix_l2pf_extra" in m.__dict__:
                 m.register_forward_pre_hook(self._collect)
                 n += 1
+                base = _lora_base_linear(m)
+                if base is not None:
+                    self.seen.add(id(base))
         if n == 0:
             raise SystemExit(f"{MARK} no Linear-like module under the {name} model "
                              f"({type(root).__name__}): nothing to prefetch")
@@ -389,6 +420,26 @@ def attach(har) -> None:
              "GPUModelRunner.load_model")
 
 
+def _runner_tp_size(runner) -> int | None:
+    """Best-effort TP world size for heterogeneous TP=1/TP>1 pool checks."""
+    pc = getattr(runner, "parallel_config", None)
+    if pc is None:
+        vc = getattr(runner, "vllm_config", None)
+        pc = getattr(vc, "parallel_config", None) if vc is not None else None
+    tp = getattr(pc, "tensor_parallel_size", None) if pc is not None else None
+    if isinstance(tp, int) and tp >= 1:
+        return tp
+    try:
+        from vllm.distributed import get_tp_group
+
+        ws = getattr(get_tp_group(), "world_size", None)
+        if isinstance(ws, int) and ws >= 1:
+            return ws
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _patch_runner(module) -> None:
     import functools
 
@@ -401,6 +452,9 @@ def _patch_runner(module) -> None:
     def load_model(self, *a, **kw):
         out = orig(self, *a, **kw)
         if RECORDER is None or RECORDER.hars == 0:
+            if _runner_tp_size(self) == 1:
+                _say(f"INERT: {GATE_ENV}=1 on tp_size=1 worker (no host all-reduce)")
+                return out
             raise SystemExit(f"{MARK} {GATE_ENV}=1 but no host all-reduce in this worker "
                              "(needs SUFFIX_NCCL_BANDS with the har spec)")
         roots = [("target", getattr(self, "model", None)),

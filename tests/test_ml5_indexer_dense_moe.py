@@ -1120,3 +1120,36 @@ def test_ml5_moe_mxfp4_triton_ast_and_single_layout():
     assert src.count("tl.dot_scaled(") >= 2
     assert "SUFFIX_ML5_MOE_MXFP4_MIN_M" in src
     assert "SUFFIX_ML5_MOE_MXFP4_ACT" in src
+    assert not any(
+        isinstance(n, ast.Call) and ast.unparse(n.func) == "torch.bincount"
+        for n in ast.walk(tree)
+    )
+
+
+def test_ml5_moe_mxfp4_build_expert_route_is_cudagraph_safe_and_exact(monkeypatch):
+    """_build_expert_route must never call torch.bincount (D2H sync breaks CUDA graphs)
+    and must match exact counts/starts/order across balanced, skewed, empty, and -1 inputs."""
+    def _forbid_bincount(*_a, **_kw):
+        raise AssertionError("torch.bincount is forbidden (D2H sync breaks CUDA graph capture)")
+
+    monkeypatch.setattr(torch, "bincount", _forbid_bincount)
+
+    # Mixed active + off-rank (-1) experts
+    local_ids = torch.tensor([[3, -1, 1, 3], [0, 3, -1, 1], [-1, -1, 2, 0]], dtype=torch.int32)
+    order, counts, starts = MOE._build_expert_route(local_ids, e_local=5)
+    assert counts.tolist() == [2, 2, 1, 3, 0]
+    assert starts.tolist() == [0, 2, 4, 5, 8]
+    flat = local_ids.reshape(-1)
+    for e in range(5):
+        s, c = int(starts[e]), int(counts[e])
+        pairs = order[s : s + c].tolist()
+        assert pairs == sorted(pairs)
+        assert all(int(flat[p]) == e for p in pairs)
+
+    # Empty input & all off-rank (-1)
+    order0, counts0, starts0 = MOE._build_expert_route(torch.empty((0, 4), dtype=torch.int32), e_local=4)
+    assert order0.numel() == 0 and counts0.tolist() == [0, 0, 0, 0] and starts0.tolist() == [0, 0, 0, 0]
+
+    off = torch.full((3, 2), -1, dtype=torch.int32)
+    _, counts_off, starts_off = MOE._build_expert_route(off, e_local=4)
+    assert counts_off.tolist() == [0, 0, 0, 0] and starts_off.tolist() == [0, 0, 0, 0]

@@ -490,16 +490,25 @@ def _make_mock_punica_module(
 @pytest.fixture(autouse=True)
 def _clean_env_and_state(monkeypatch):
     """Isolate env vars, module _STATE, _PUNICA_REGISTRY, and sys.meta_path."""
-    for env in (LF.GATE_ENV, LF.MAX_M_ENV, LF.MAX_M_ALIAS_ENV, LF.MAX_R_ENV):
+    for env in (
+        LF.GATE_ENV,
+        LF.SORTED_ENV,
+        LF.MAX_M_ENV,
+        LF.MAX_M_ALIAS_ENV,
+        LF.MAX_R_ENV,
+    ):
         monkeypatch.delenv(env, raising=False)
 
     orig_state = dict(LF._STATE)
     orig_reg = dict(LF._PUNICA_REGISTRY)
+    orig_devs = set(LF._SM120_VERIFIED_DEVICES)
     orig_meta_path = list(sys.meta_path)
     LF._STATE.update(
         installed=False,
         patched=False,
         op_registered=False,
+        sorted_op_registered=False,
+        sorted_enabled=False,
         non_sm120_logged=False,
         launch_logged=False,
         fallback_logged=False,
@@ -509,6 +518,7 @@ def _clean_env_and_state(monkeypatch):
         orig_add_lora_linear=None,
     )
     LF._PUNICA_REGISTRY.clear()
+    LF._SM120_VERIFIED_DEVICES.clear()
     try:
         yield
     finally:
@@ -516,6 +526,8 @@ def _clean_env_and_state(monkeypatch):
         LF._STATE.update(orig_state)
         LF._PUNICA_REGISTRY.clear()
         LF._PUNICA_REGISTRY.update(orig_reg)
+        LF._SM120_VERIFIED_DEVICES.clear()
+        LF._SM120_VERIFIED_DEVICES.update(orig_devs)
         sys.meta_path[:] = orig_meta_path
 
 
@@ -1900,4 +1912,357 @@ def test_fake_triton_launcher_end_to_end_cpu(
     )
     rtol, atol = _tol_for(dtype)
     torch.testing.assert_close(y_got, y_naive, rtol=rtol, atol=atol)
+
+
+# ===========================================================================
+# 7. LoRA-sorted tile coalescing (SUFFIX_SM120_LORA_SORTED=1)
+# ===========================================================================
+def _simulate_sorted_2stage_tiles(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    lora_a_stacked: tuple[torch.Tensor, ...],
+    lora_b_stacked: tuple[torch.Tensor, ...],
+    scale: float,
+    output_slices: tuple[int, ...],
+    token_lora_indices: torch.Tensor,
+    sorted_token_indices: torch.Tensor,
+    *,
+    offset_start: int = 0,
+    block_m: int = LF.BLOCK_M,
+    block_n: int = LF.BLOCK_N,
+    block_k: int = LF.BLOCK_K,
+    split_k: int | None = None,
+) -> dict[str, int]:
+    """Exact CPU mirror of _sm120_lora_shrink_sorted_kernel + _sm120_lora_expand_sorted_kernel."""
+    m, k = int(x.shape[0]), int(x.shape[1])
+    num_slices = len(lora_a_stacked)
+    num_loras = int(lora_a_stacked[0].shape[0])
+    r = int(lora_a_stacked[0].shape[2])
+    max_slice_n = max(int(n) for n in output_slices)
+
+    sk = (
+        LF.compute_split_k(m, k, num_slices, block_m=block_m, block_k=block_k)
+        if split_k is None
+        else int(split_k)
+    )
+    k_per_split = LF.compute_k_per_split(k, sk, block_k=block_k)
+    partial = torch.full((sk, num_slices, m, r), float("nan"), dtype=torch.float32)
+
+    stats = {
+        "split_k": sk,
+        "shrink_fast1_inactive": 0,
+        "shrink_fast2_uniform": 0,
+        "shrink_mixed_tiles": 0,
+        "shrink_dots": 0,
+        "expand_fast1_inactive": 0,
+        "expand_fast2_uniform": 0,
+        "expand_mixed_tiles": 0,
+        "expand_dots": 0,
+    }
+    m_tiles = LF.cdiv(m, block_m)
+    n_tiles = LF.cdiv(max_slice_n, block_n)
+
+    def _tile_meta(pid_m: int):
+        pos = torch.arange(pid_m * block_m, (pid_m + 1) * block_m, dtype=torch.long)
+        pos_mask = pos < m
+        raw_tok = torch.full((block_m,), -1, dtype=torch.int64)
+        raw_tok[pos_mask] = sorted_token_indices[pos[pos_mask]].to(torch.int64)
+        tok_valid = pos_mask & (raw_tok >= 0) & (raw_tok < m)
+        tok_idx = torch.where(tok_valid, raw_tok, torch.zeros_like(raw_tok))
+        raw_ids = torch.full((block_m,), -1, dtype=torch.int64)
+        raw_ids[tok_valid] = token_lora_indices[tok_idx[tok_valid]].to(torch.int64)
+        in_bounds = tok_valid & (raw_ids >= 0) & (raw_ids < num_loras)
+        lora_ids = torch.where(in_bounds, raw_ids.to(torch.int32), torch.tensor(-1, dtype=torch.int32))
+        return pos_mask, tok_valid, tok_idx, lora_ids
+
+    for pid_m in range(m_tiles):
+        pos_mask, tok_valid, tok_idx, lora_ids = _tile_meta(pid_m)
+        min_id = int(torch.where(pos_mask, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+        max_id = int(torch.where(pos_mask, lora_ids, torch.tensor(-2147483647, dtype=torch.int32)).max().item())
+        p_start = pid_m * block_m
+        p_end = min(p_start + block_m, m)
+        tile_rows = p_end - p_start
+
+        for pid_s in range(num_slices):
+            for pid_k in range(sk):
+                k_start = 0 if sk == 1 else pid_k * k_per_split
+                k_end = k if sk == 1 else min(k_start + k_per_split, k)
+                if sk > 1 and k_start >= k:
+                    partial[pid_k, pid_s, p_start:p_end, :] = 0.0
+                    continue
+                if max_id < 0:
+                    stats["shrink_fast1_inactive"] += 1
+                    partial[pid_k, pid_s, p_start:p_end, :] = 0.0
+                elif min_id == max_id and min_id >= 0:
+                    stats["shrink_fast2_uniform"] += 1
+                    acc = torch.zeros((block_m, r), dtype=torch.float32)
+                    for k_rel in range(0, k_end - k_start, block_k):
+                        kb = k_start + k_rel
+                        ke = min(kb + block_k, k_end)
+                        x_tile = torch.zeros((block_m, ke - kb), dtype=x.dtype)
+                        x_tile[tok_valid] = x[tok_idx[tok_valid], kb:ke]
+                        a_tile = lora_a_stacked[pid_s][min_id, 0, :, kb:ke]
+                        acc = acc + (x_tile.float() @ a_tile.float().t())
+                    stats["shrink_dots"] += 1
+                    partial[pid_k, pid_s, p_start:p_end, :] = acc[:tile_rows]
+                else:
+                    stats["shrink_mixed_tiles"] += 1
+                    acc = torch.zeros((block_m, r), dtype=torch.float32)
+                    rem = tok_valid & (lora_ids >= 0)
+                    while int(rem.to(torch.int32).max().item()) > 0:
+                        cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+                        row_match = rem & (lora_ids == cur_id)
+                        dot_acc = torch.zeros((block_m, r), dtype=torch.float32)
+                        for k_rel in range(0, k_end - k_start, block_k):
+                            kb = k_start + k_rel
+                            ke = min(kb + block_k, k_end)
+                            x_tile = torch.zeros((block_m, ke - kb), dtype=x.dtype)
+                            x_tile[row_match] = x[tok_idx[row_match], kb:ke]
+                            a_tile = lora_a_stacked[pid_s][cur_id, 0, :, kb:ke]
+                            dot_acc = dot_acc + (x_tile.float() @ a_tile.float().t())
+                        stats["shrink_dots"] += 1
+                        acc = torch.where(row_match[:, None], dot_acc, acc)
+                        rem = rem & (lora_ids != cur_id)
+                    partial[pid_k, pid_s, p_start:p_end, :] = acc[:tile_rows]
+
+    assert not torch.isnan(partial).any(), "sorted shrink left NaN in partial!"
+
+    slice_offs, running = [], int(offset_start)
+    for n_s in output_slices:
+        slice_offs.append(running)
+        running += int(n_s)
+
+    for pid_m in range(m_tiles):
+        pos_mask, tok_valid, tok_idx, lora_ids = _tile_meta(pid_m)
+        min_id = int(torch.where(pos_mask, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+        max_id = int(torch.where(pos_mask, lora_ids, torch.tensor(-2147483647, dtype=torch.int32)).max().item())
+        p_start = pid_m * block_m
+        p_end = min(p_start + block_m, m)
+        tile_rows = p_end - p_start
+
+        for pid_s in range(num_slices):
+            cur_n = int(output_slices[pid_s])
+            cur_off = slice_offs[pid_s]
+            b_dtype = lora_b_stacked[pid_s].dtype
+            for pid_n in range(n_tiles):
+                n_start = pid_n * block_n
+                if n_start >= cur_n:
+                    continue
+                n_end = min(n_start + block_n, cur_n)
+                n_cols = n_end - n_start
+                if max_id < 0:
+                    stats["expand_fast1_inactive"] += 1
+                    continue
+                active_mask = (tok_valid[:tile_rows] & (lora_ids[:tile_rows] >= 0))[:, None]
+                mid_acc = torch.zeros((block_m, r), dtype=torch.float32)
+                for sk_i in range(sk):
+                    chunk = torch.where(
+                        active_mask,
+                        partial[sk_i, pid_s, p_start:p_end, :],
+                        torch.zeros((tile_rows, r), dtype=torch.float32),
+                    )
+                    mid_acc[:tile_rows] += chunk
+                mid_tile = (mid_acc * float(scale)).to(b_dtype)
+                if min_id == max_id and min_id >= 0:
+                    stats["expand_fast2_uniform"] += 1
+                    b_tile = lora_b_stacked[pid_s][min_id, 0, n_start:n_end, :]
+                    delta = mid_tile.float() @ b_tile.float().t()
+                    stats["expand_dots"] += 1
+                else:
+                    stats["expand_mixed_tiles"] += 1
+                    delta = torch.zeros((block_m, n_cols), dtype=torch.float32)
+                    rem = tok_valid & (lora_ids >= 0)
+                    while int(rem.to(torch.int32).max().item()) > 0:
+                        cur_id = int(torch.where(rem, lora_ids, torch.tensor(2147483647, dtype=torch.int32)).min().item())
+                        row_match = rem & (lora_ids == cur_id)
+                        b_tile = lora_b_stacked[pid_s][cur_id, 0, n_start:n_end, :]
+                        cur_delta = mid_tile.float() @ b_tile.float().t()
+                        stats["expand_dots"] += 1
+                        delta = torch.where(row_match[:, None], cur_delta, delta)
+                        rem = rem & (lora_ids != cur_id)
+                write_rows = tok_valid[:tile_rows] & (lora_ids[:tile_rows] >= 0)
+                if write_rows.any():
+                    dst = tok_idx[:tile_rows][write_rows]
+                    prev = y[dst, cur_off + n_start : cur_off + n_end].float()
+                    y[dst, cur_off + n_start : cur_off + n_end] = (
+                        prev + delta[:tile_rows][write_rows]
+                    ).to(y.dtype)
+    return stats
+
+
+def test_triton_36_ast_sorted_kernels():
+    shrink_src, shrink_def = _inspect_triton_kernel(LF._sm120_lora_shrink_sorted_kernel)
+    assert shrink_def.name == "_sm120_lora_shrink_sorted_kernel"
+    _assert_triton_36_rules(
+        shrink_src,
+        shrink_def,
+        expected_constexpr={"NUM_SLICES", "SPLIT_K", "BLOCK_M", "BLOCK_R", "BLOCK_K"},
+        scalar_param_names={
+            "x_sm", "partial_sk", "partial_ss", "partial_sm",
+            "a0_s0", "a0_sr", "a1_s0", "a1_sr", "a2_s0", "a2_sr", "a3_s0", "a3_sr",
+            "token_lora_s0", "sorted_idx_s0", "M", "K", "R", "num_loras", "k_per_split",
+        },
+        min_dot_count=2,
+    )
+    assert "if k_start >= K:" in shrink_src
+
+    expand_src, expand_def = _inspect_triton_kernel(LF._sm120_lora_expand_sorted_kernel)
+    assert expand_def.name == "_sm120_lora_expand_sorted_kernel"
+    _assert_triton_36_rules(
+        expand_src,
+        expand_def,
+        expected_constexpr={"NUM_SLICES", "SPLIT_K", "BLOCK_M", "BLOCK_N", "BLOCK_R", "ADD_INPUTS"},
+        scalar_param_names={
+            "partial_sk", "partial_ss", "partial_sm", "y_sm",
+            "b0_s0", "b0_sn", "b1_s0", "b1_sn", "b2_s0", "b2_sn", "b3_s0", "b3_sn",
+            "n0", "n1", "n2", "n3", "off0", "off1", "off2", "off3",
+            "token_lora_s0", "sorted_idx_s0", "M", "R", "num_loras", "scale",
+        },
+        min_dot_count=2,
+    )
+    assert "if n_start >= cur_n:" in expand_src
+
+
+@pytest.mark.parametrize("y_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("omit_inactive_in_sorted", [False, True])
+def test_sorted_tile_coalescing_parity_and_2x_dot_reduction(y_dtype, omit_inactive_in_sorted):
+    """M=240 (48 reqs x 5 MTP tokens), 10 active LoRAs + base rows:
+    1. Exact numerical parity vs _naive_per_token_oracle (including sentinel -1
+       entries in sorted_idx when inactive rows are omitted).
+    2. Proves >2.0x fewer shrink/expand Tensor-Core dot passes vs unsorted tiles."""
+    torch.manual_seed(2026)
+    num_loras = 10
+    m = 240  # 48 reqs x 5 tokens/req (nemochonk-v8 max_num_seqs=48, k=4)
+    k = 1024
+    r = 32
+    slices = (128, 256)
+    total_n = sum(slices)
+    scale = 0.5
+
+    # Realistic 48-req MTP-4 batch: 40 active-LoRA reqs (round-robin across 10 LoRAs)
+    # + 8 base-model (-1) reqs interleaved every 6th request.
+    token_lora_ids: list[int] = []
+    for req in range(48):
+        lid = -1 if req % 6 == 5 else (req % num_loras)
+        token_lora_ids.extend([lid] * 5)
+
+    x = torch.randn(m, k, dtype=torch.bfloat16) * 0.2
+    y_init = torch.randn(m, total_n, dtype=y_dtype)
+    a_stacked, b_stacked = _make_lora_weights(num_loras, r, k, slices, torch.bfloat16)
+    tok_lora = torch.tensor(token_lora_ids, dtype=torch.int32)
+
+    if omit_inactive_in_sorted:
+        active_order = [i for _, i in sorted((lid, i) for i, lid in enumerate(token_lora_ids) if lid >= 0)]
+        sorted_idx = torch.tensor(
+            active_order + [-1] * (m - len(active_order)), dtype=torch.int32
+        )
+    else:
+        sorted_idx = torch.argsort(tok_lora, stable=True).to(torch.int32)
+
+    y_unsorted = y_init.clone()
+    st_unsorted = _simulate_2stage_triton_tiles(
+        y_unsorted, x, a_stacked, b_stacked, scale, slices, tok_lora, add_inputs=True
+    )
+    y_sorted = y_init.clone()
+    st_sorted = _simulate_sorted_2stage_tiles(
+        y_sorted, x, a_stacked, b_stacked, scale, slices, tok_lora, sorted_idx
+    )
+    y_naive = _naive_per_token_oracle(
+        y_init, x, a_stacked, b_stacked, scale, slices, token_lora_ids, add_inputs=True
+    )
+
+    rtol, atol = _tol_for(torch.bfloat16)
+    torch.testing.assert_close(y_sorted, y_naive, rtol=rtol, atol=atol)
+    torch.testing.assert_close(y_sorted, y_unsorted, rtol=rtol, atol=atol)
+
+    # Inactive rows must stay bitwise identical to y_init
+    inactive = [i for i, lid in enumerate(token_lora_ids) if lid < 0]
+    assert torch.equal(y_sorted[inactive], y_init[inactive])
+
+    # Sorted tiles cut mixed-LoRA dot passes by >= 2.0x and enable pure-skip + uniform tiles!
+    assert st_unsorted["shrink_dots"] >= 2 * st_sorted["shrink_dots"], (
+        f"expected >=2x shrink dot reduction: unsorted={st_unsorted}, sorted={st_sorted}"
+    )
+    assert st_unsorted["expand_dots"] >= 2 * st_sorted["expand_dots"], (
+        f"expected >=2x expand dot reduction: unsorted={st_unsorted}, sorted={st_sorted}"
+    )
+    assert st_sorted["shrink_fast1_inactive"] > 0
+    assert st_sorted["shrink_fast2_uniform"] > st_unsorted["shrink_fast2_uniform"]
+
+
+def test_sorted_gate_fail_closed_custom_op_and_launcher(monkeypatch, capsys):
+    # Gate off by default; requires SUFFIX_SM120_LORA_FUSED=1 too.
+    assert LF.is_sorted_enabled() is False
+    monkeypatch.setenv(LF.SORTED_ENV, "1")
+    assert LF.is_sorted_enabled() is False
+    monkeypatch.setenv(LF.GATE_ENV, "1")
+    assert LF.is_sorted_enabled() is True
+
+    # Register sorted custom op (14-arg schema, fake impl returns None).
+    registered: list[dict[str, Any]] = []
+
+    def _fake_reg(*, op_name, op_func, mutates_args=None, fake_impl=None, **_kw):
+        schema = torch.library.infer_schema(op_func, mutates_args=mutates_args or ())
+        registered.append({"op_name": op_name, "schema": schema, "fake_impl": fake_impl})
+        monkeypatch.setattr(getattr(torch.ops, "vllm"), op_name, op_func, raising=False)
+
+    fake_utils = types.ModuleType("vllm.utils.torch_utils")
+    fake_utils.direct_register_custom_op = _fake_reg
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", fake_utils)
+
+    sop = LF._ensure_sorted_custom_op()
+    assert sop is not None
+    assert registered[0]["op_name"] == LF.OP_NAME_SORTED
+    assert "Tensor sorted_token_indices" in registered[0]["schema"]
+    assert registered[0]["fake_impl"](*[None] * 14) is None
+
+    # Fail-closed when token_indices_sorted_by_lora_ids is missing on PunicaWrapperGPU.
+    monkeypatch.setattr(LF, "_device_capability", lambda: (12, 0))
+    mod = _make_mock_punica_module(meta_layout="token_mapping_meta")
+    assert LF.apply(mod) is True
+    assert "sorted=on" in capsys.readouterr().err
+
+    a_ok, b_ok = _make_lora_weights(4, 16, 64, (32, 32), torch.bfloat16)
+    tok_lids = [2, 0, -1, 3, 1, 2, 0, 1]
+    tok_t, no_lora = _make_token_lora_tensor(tok_lids)
+    punica = mod.PunicaWrapperGPU((tok_t, no_lora))
+    x = torch.randn(len(tok_lids), 64, dtype=torch.bfloat16)
+    y = torch.randn(len(tok_lids), 64, dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError, match="token_indices_sorted_by_lora_ids"):
+        punica.add_lora_linear(y.clone(), x, a_ok, b_ok, 1.0, (32, 32))
+
+    # Attach sorted indices -> succeeds and matches exact oracle.
+    sorted_t = torch.argsort(tok_t[: len(tok_lids)], stable=True).to(torch.int32)
+    punica.token_mapping_meta.token_indices_sorted_by_lora_ids = sorted_t
+    y_got = y.clone()
+    punica.add_lora_linear(y_got, x, a_ok, b_ok, 1.0, (32, 32))
+    y_exp = _naive_per_token_oracle(y, x, a_ok, b_ok, 1.0, (32, 32), tok_lids)
+    torch.testing.assert_close(y_got, y_exp, rtol=2e-3, atol=2e-3)
+
+    # Verify launcher routes add_inputs=True to sorted kernels and add_inputs=False to unsorted.
+    called: list[str] = []
+
+    class _TagKernel:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            return lambda *a, **kw: called.append(self.tag)
+
+    monkeypatch.setattr(LF, "_HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(LF, "_sm120_lora_shrink_sorted_kernel", _TagKernel("shrink_sorted"))
+    monkeypatch.setattr(LF, "_sm120_lora_expand_sorted_kernel", _TagKernel("expand_sorted"))
+    monkeypatch.setattr(LF, "_sm120_lora_shrink_kernel", _TagKernel("shrink_unsorted"))
+    monkeypatch.setattr(LF, "_sm120_lora_expand_kernel", _TagKernel("expand_unsorted"))
+
+    LF._launch_sm120_lora_fused_triton(
+        y.clone(), x, a_ok, b_ok, 1.0, (32, 32), 0, True, tok_t, sorted_token_indices=sorted_t
+    )
+    LF._launch_sm120_lora_fused_triton(
+        y.clone(), x, a_ok, b_ok, 1.0, (32, 32), 0, False, tok_t, sorted_token_indices=sorted_t
+    )
+    assert called == ["shrink_sorted", "expand_sorted", "shrink_unsorted", "expand_unsorted"]
 

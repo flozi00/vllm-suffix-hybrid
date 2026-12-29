@@ -586,14 +586,13 @@ class HostAllReduce:
         return out
 
     def supports_gather(self, x) -> bool:
-        return (not self.disabled and x.is_cuda and x.is_contiguous()
-                and x.element_size() in (2, 4))
+        return not self.disabled and x.is_cuda and x.element_size() in (2, 4)
 
     def all_gather_into(self, out, x) -> None:
         """out (contiguous, world * x.numel() elements, x's dtype) = concat of every rank's x."""
         import torch
 
-        xi = x.reshape(-1).view(torch.int16)
+        xi = x.contiguous().reshape(-1).view(torch.int16)
         n = xi.numel()
         if n == 0:
             return

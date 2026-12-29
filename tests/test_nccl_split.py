@@ -385,3 +385,21 @@ def test_autotune_in_setup_keeps_only_used_comms_and_degrades_on_failure(monkeyp
     assert mod.CudaCommunicator(unique_name="ep:0")._suffix_pick is None  # autotune: tp only
     monkeypatch.setattr(ns, "tune", lambda *a: 1 / 0)
     assert mod.CudaCommunicator()._suffix_pick is None  # failure -> static bands (none here)
+
+
+def test_world2_har1_band_and_noncontiguous_supports_gather():
+    from suffix_hybrid import host_ar
+
+    bands = ns.parse_bands("0-4M:har1,4M-inf:allreduce:ring/Simple")
+    assert bands == [(0, 4 * M, "har1"), (4 * M, ns.INF, "allreduce:ring/Simple")]
+    # At world_size=2, har1 routes all <=4M messages to 1-barrier one-shot (same PCIe bytes as 2-shot).
+    assert host_ar.route(240 * 3072, ns.INF, ns.INF) == "one"
+    assert host_ar.route(240 * 3072, 48 * K, ns.INF) == "two"
+
+    har = object.__new__(host_ar.HostAllReduce)
+    har.disabled = False
+    # Fake non-contiguous CUDA tensor view (e.g., transposed slice) must still be accepted by supports_gather
+    non_contig = types.SimpleNamespace(is_cuda=True, is_contiguous=lambda: False, element_size=lambda: 2)
+    one_byte = types.SimpleNamespace(is_cuda=True, is_contiguous=lambda: True, element_size=lambda: 1)
+    assert har.supports_gather(non_contig) is True
+    assert har.supports_gather(one_byte) is False
