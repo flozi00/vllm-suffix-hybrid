@@ -1,26 +1,8 @@
 name: Kernels (python)
-# The cheap path: Helion kernels, tuned configs, sm120 shims, the bundle
-# builder and the Python test suite. No Rust, no maturin, no cuda-oxide, no
-# rustup — a kernel iteration is a ~2 minute job instead of a full rebuild.
-#
-# It overlays the checkout onto the native bundle that native.yml published
-# (keyed on the Rust + oxide-crate inputs). When that bundle is absent the
-# commit's Rust inputs changed too, which means native.yml is building and
-# testing this very commit — so this job reports a skip instead of racing it.
+# Manual dispatch only (owner 2026-12-29: save GitHub CI minutes — Python/Triton/Helion
+# iterations bundle locally in seconds against the cached Linux x86_64 native base
+# keyed by scripts/native_key.sh, with $0 GitHub CI cost).
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'suffix_hybrid/**'
-      - 'sm120/**'
-      - 'sitecustomize.py'
-      - 'suffix_hybrid_*_ep.py'
-      - 'suffix_*_ep-1.0.dist-info/**'
-      - 'scripts/runtime_bundle.py'
-      - 'scripts/test_runtime_bundle.py'
-      - 'scripts/native_key.sh'
-      - 'tests/**'
-      - '.github/workflows/kernels.yml'
   workflow_dispatch:
 permissions:
   contents: read
